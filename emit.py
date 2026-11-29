@@ -15,6 +15,7 @@ Stop, SubagentStop, SessionEnd (see the settings.json snippet / install script).
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.request
 
@@ -109,6 +110,103 @@ def subagent_count(sid, delta=0, reset=False):
         except IOError:
             pass
     return n
+
+
+# ---- Process identity: which window is this session in? ---------------------
+# The hook runs as a child of the Claude process; walking up the parent chain
+# finds Claude (command `claude`, or a bare version string like `2.1.332` for
+# the native build) and — on the Mac — the Ghostty process that owns the window
+# (Ghostty runs one process per window). The dashboard focuses that pid
+# directly instead of guessing by window title. One `ps` call, cached per
+# session in /tmp and recomputed on SessionStart / UserPromptSubmit or when the
+# cached Claude pid has died.
+CLAUDE_COMM_RE = re.compile(r"^(claude|\d+\.\d+\.\d+)$")
+GHOSTTY_COMM_RE = re.compile(r"^ghostty$", re.I)
+PROC_KEYS = ("claude_pid", "ghostty_pid", "tty")
+
+
+def _proc_cache_path(sid):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", sid or "")[:64]
+    return f"/tmp/agent-proc-{safe}.json" if safe else None
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _ps_row(pid):
+    """(ppid, tty, comm) for one pid via `ps -p` (~4 ms; a full `ps -A` with
+    tty costs ~100 ms on a busy Mac). Works on macOS and Linux."""
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,tty=,comm=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=1).stdout.strip()
+        ppid, tty, comm = out.split(None, 2)
+        return int(ppid), tty, comm.strip()
+    except Exception:
+        return None
+
+
+def find_process_identity(start_pid=None, ps_text=None):
+    """{claude_pid, ghostty_pid, tty} from the hook's ancestry (0/"" when not
+    found). `ps_text` (a `ps -A -o pid=,ppid=,tty=,comm=` listing) is for tests;
+    normally each ancestor is looked up with its own small `ps -p` call."""
+    info = {"claude_pid": 0, "ghostty_pid": 0, "tty": ""}
+    table = None
+    if ps_text is not None:
+        table = {}
+        for line in ps_text.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                continue
+            try:
+                table[int(parts[0])] = (int(parts[1]), parts[2], parts[3].strip())
+            except ValueError:
+                continue
+    pid = start_pid if start_pid is not None else os.getppid()
+    seen = set()
+    for _ in range(16):
+        if not pid or pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        row = table.get(pid) if table is not None else _ps_row(pid)
+        if not row:
+            break
+        ppid, tty, comm = row
+        base = os.path.basename(comm.rstrip("/"))
+        if not info["claude_pid"] and CLAUDE_COMM_RE.match(base):
+            info["claude_pid"] = pid
+            info["tty"] = "" if tty in ("??", "?", "-") else tty
+        if GHOSTTY_COMM_RE.match(base):
+            info["ghostty_pid"] = pid
+            break
+        pid = ppid
+    return info
+
+
+def process_identity(sid, event):
+    path = _proc_cache_path(sid)
+    if path and event not in ("SessionStart", "UserPromptSubmit"):
+        try:
+            with open(path) as f:
+                cached = json.load(f)
+            if cached.get("claude_pid") and _pid_alive(cached["claude_pid"]):
+                return {k: cached.get(k) for k in PROC_KEYS}
+        except Exception:
+            pass
+    info = find_process_identity()
+    if path:
+        try:
+            with open(path, "w") as f:
+                json.dump(info, f)
+        except OSError:
+            pass
+    return info
 
 
 def read_transcript(path):
@@ -222,6 +320,17 @@ def main():
     # present on most hook events; the cockpit badges non-default modes.
     if hook.get("permission_mode"):
         payload["permission_mode"] = str(hook["permission_mode"])[:32]
+
+    # Which process/window this session lives in (for deterministic focus).
+    try:
+        if event == "SessionEnd":
+            p = _proc_cache_path(sid)
+            if p and os.path.exists(p):
+                os.remove(p)
+        else:
+            payload.update(process_identity(sid, event))
+    except Exception:
+        pass
 
     if os.environ.get("AGENT_WINDOW_NAME"):
         payload["window_name"] = os.environ["AGENT_WINDOW_NAME"]

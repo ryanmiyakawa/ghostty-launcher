@@ -109,6 +109,13 @@ def ingest(payload):
             # Explicit window identity, if the emitter had it.
             "window_name": payload.get("window_name") or prev.get("window_name", ""),
             "window_color": payload.get("window_color") or prev.get("window_color", ""),
+            # Process identity for deterministic window focus: the Claude pid,
+            # its controlling tty and the owning Ghostty (per-window) process.
+            # Present-but-empty in a payload means "none" (e.g. a session
+            # resumed outside Ghostty), so only fall back when the key is absent.
+            "claude_pid": payload["claude_pid"] if "claude_pid" in payload else prev.get("claude_pid", 0),
+            "ghostty_pid": payload["ghostty_pid"] if "ghostty_pid" in payload else prev.get("ghostty_pid", 0),
+            "tty": payload["tty"] if "tty" in payload else prev.get("tty", ""),
             "first_seen": prev.get("first_seen", _now()),
             "last_seen": _now(),
         }

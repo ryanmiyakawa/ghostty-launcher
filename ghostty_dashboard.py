@@ -848,15 +848,41 @@ def find_project(name):
     return None
 
 
+def window_title(p, host=None):
+    """The locked Ghostty --title for project `p`'s window on `host`. The home
+    host's window is titled with the bare project name (other code — Cockpit
+    joins, host_window_titles — relies on that); the other host's window gets
+    "<name> · Laptop" / "<name> · Minerva"."""
+    name = p.get("name") or ""
+    if not name or _is_generic_remote(p):
+        return name
+    host = host or project_home(p)
+    if host == project_home(p) or host not in HOST_LABEL:
+        return name
+    return f"{name} \u00b7 {HOST_LABEL[host]}"
+
+
+def window_title_candidates(p, host=None):
+    """Titles an existing window of `p` on `host` may carry, best first: the
+    current scheme, then the legacy "<name> @mini" stamp of older mini windows."""
+    host = host or project_home(p)
+    out = [window_title(p, host)]
+    if host == "mini" and not _is_generic_remote(p) and p.get("name"):
+        out.append(f"{p['name']} @mini")
+    return [t for i, t in enumerate(out) if t and t not in out[:i]]
+
+
 def resolve_launch(p, host=None):
     """kwargs for launch_ghostty() for project `p` on `host` (default: home)."""
     base = {
         "directory": p.get("directory") or "~",
         "background": p.get("background") or "#1a1a2e",
         "foreground": p.get("foreground") or "#ffffff",
-        # The window --title stays the project name: the Cockpit focuses
-        # windows by it.
-        "title": p.get("name") or None,
+        # The window --title is the project name on its home host (the
+        # Cockpit and the Launcher find windows by it); a window on the
+        # NON-home host gets "<name> · <Host>" so each host's window is
+        # found independently. See window_title().
+        "title": window_title(p, host) or None,
         "command": p.get("command") or None,
     }
     if _is_generic_remote(p):
@@ -1155,11 +1181,13 @@ def _euvtech_project():
     return None
 
 
-def _open_euvtech_window():
+def _open_euvtech_window(force=False):
+    """Focus the VPN window if it's already open on this laptop, else open it.
+    force=True always opens one (the tmux session has to be created)."""
     p = _euvtech_project()
     if not p:
         return False
-    return launch_ghostty(**resolve_launch(p, "mini"))
+    return focus_or_launch(p, "mini", force=force).get("ok", False)
 
 
 def vpn_euvtech_connect():
@@ -1175,7 +1203,7 @@ def vpn_euvtech_connect():
     if last == "NOSESSION":
         if not _euvtech_project():
             return {"ok": False, "error": f"no launcher project {VPN_EUVTECH_PROJECT!r}"}
-        ok = _open_euvtech_window()   # creates the session running euvtech-split
+        ok = _open_euvtech_window(force=True)   # creates the session running euvtech-split
         _vpn_kick()
         return {"ok": ok, "started": "session", "hint": hint}
     if last == "SENT":
@@ -1940,40 +1968,274 @@ def dismiss_session(sid):
     return {"ok": ok}
 
 
-def focus_window(title, alt="", hint="", sid="", cwd="", mach=""):
-    """Ask Hammerspoon to focus the terminal window matching one of the
-    needles, tried in order: `title` (launcher-stamped --title), `alt` (cwd
-    basename), `hint` (Claude Code's AI task summary — its live window-retitle
-    text). When sid+cwd are given (local sessions), the hint is re-read fresh
-    from the transcript at focus time. For remote sessions `mach` resolves to
-    the host's ssh target and rides along as a last-resort needle: Hammerspoon
-    finds the interactive `ssh <target>` process and focuses the terminal
-    window that owns it — deterministic even when a locked window title hides
-    the session's ai-title. Always returns JSON; broken HS → {ok: false}."""
-    fresh = transcript_hint(cwd, sid)
-    hint = fresh or hint
-    ssh_target = _host_ssh_target(mach) if mach else ""
-    if not (title or alt or hint or ssh_target):
-        return {"ok": False, "error": "no title"}
-    # Candidate priority. For LOCAL sessions the freshest ai-title (hint) is the
-    # strongest needle and must be tried FIRST: an unlocked window carries that
-    # exact title so it matches its own window, while a stale/over-broad launcher
-    # title (e.g. a session cwd-joined to a broad DIRECTORY project) would
-    # otherwise shadow-match an unrelated locked window of that name. Locked
-    # windows simply miss the hint and fall through to title — strictly better.
-    # Remote sessions keep title-first (their locked host-window title), then the
-    # ssh-process discovery fallback.
-    is_local = not mach
-    order = "hint,title,alt" if is_local else "title,alt,hint"
+# ---- Existing-window lookup (Ghostty: one process per window) ---------------
+# Every Launcher window is its own Ghostty process started with a LOCKED
+# --title, so `ps` is the ground truth for "is that window already open":
+#   /Applications/Ghostty.app/Contents/MacOS/ghostty --background=… --title=HP3 --working-directory=…
+#   …/ghostty --background=… --title=VPN euvtech @mini -e mosh --server=… rm-mini -- /bin/zsh -lc …
+# `ps` joins argv with spaces, so a title is delimited by the next ghostty
+# --flag, by `-e` (everything after it is the command), or by the end.
+_GHOSTTY_EXE_RE = re.compile(r"^(?:\S*/)?ghostty$")
+_GHOSTTY_CMD_RE = re.compile(r"^(.*?/Contents/MacOS/ghostty|ghostty)(?: (.*))?$")
+_TITLE_END_RE = re.compile(r"^(?:$| --[A-Za-z][\w-]*(?:=| |$)| -e(?: |$))")
+
+
+def _ps_listing():
+    # UTF-8 locale: under launchd's C locale, ps vis-encodes non-ASCII argv
+    # ("·" → "M-BM-7") and "<name> · Minerva" titles would never match.
+    # -ww: never truncate long command lines.
     try:
-        url = (f"http://127.0.0.1:{HS_FOCUS_PORT}/focus"
-               f"?title={quote(title or '')}&alt={quote(alt or '')}"
-               f"&hint={quote(hint or '')}&ssh={quote(ssh_target or '')}"
-               f"&order={quote(order)}")
+        env = dict(os.environ, LC_ALL="en_US.UTF-8", LANG="en_US.UTF-8")
+        return subprocess.run(["ps", "-ww", "-axo", "pid=,command="], capture_output=True,
+                              env=env, timeout=5).stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _ghostty_processes(ps_text):
+    """[(pid, args-after-the-binary)] for every ghostty process in a
+    `ps -axo pid=,command=` listing."""
+    out = []
+    for line in (ps_text or "").splitlines():
+        m = re.match(r"^\s*(\d+)\s+(.*)$", line)
+        if not m:
+            continue
+        c = _GHOSTTY_CMD_RE.match(m.group(2).rstrip())
+        if c:
+            out.append((int(m.group(1)), c.group(2) or ""))
+    return out
+
+
+def _args_have_title(args, title, fold=False):
+    """True if ghostty args contain `--title=<title>` exactly, as a ghostty
+    flag (before any `-e`), not as a prefix of a longer title."""
+    if fold:
+        args, title = args.lower(), title.lower()
+    needle = "--title=" + title
+    start = 0
+    while True:
+        i = args.find(needle, start)
+        if i < 0:
+            return False
+        start = i + 1
+        if i > 0 and args[i - 1] != " ":
+            continue
+        before = " " + args[:i]
+        if " -e " in before:          # inside the -e command, not a ghostty flag
+            continue
+        if _TITLE_END_RE.match(args[i + len(needle):]):
+            return True
+
+
+_MINI_HOST_TOKENS = {"rm-mini", "minerva"}
+
+
+def _window_host(args):
+    """Where a launcher window's session runs, from its ghostty args:
+    "mini" (an -e ssh/mosh command targeting Minerva), "remote" (ssh/mosh to
+    any other host), or "local" (no remote -e command)."""
+    i = (" " + args).find(" -e ")
+    if i < 0:
+        return "local"
+    cmd = args[i + 3:].split()
+    if not cmd or os.path.basename(cmd[0]) not in ("ssh", "mosh"):
+        return "local"
+    toks = {t.split("@", 1)[-1] for t in cmd[1:] if not t.startswith("-")}
+    return "mini" if toks & _MINI_HOST_TOKENS else "remote"
+
+
+def find_ghostty_pids(title, ps_text=None, host=None):
+    """Pids of Ghostty processes launched with exactly --title=<title>
+    (case-sensitive matches first, then case-insensitive ones). With `host`
+    ("local"|"mini"), only windows whose session runs there: a Minerva card
+    must never focus a same-titled laptop window, or vice versa."""
+    if not title:
+        return []
+    procs = _ghostty_processes(_ps_listing() if ps_text is None else ps_text)
+    if host in ("local", "mini"):
+        procs = [(pid, a) for pid, a in procs if _window_host(a) == host]
+    exact = [pid for pid, a in procs if _args_have_title(a, title)]
+    folded = [pid for pid, a in procs
+              if pid not in exact and _args_have_title(a, title, fold=True)]
+    return exact + folded
+
+
+def find_ghostty_pid(title, ps_text=None, host=None):
+    pids = find_ghostty_pids(title, ps_text, host)
+    return pids[0] if pids else None
+
+
+def _is_ghostty_pid(pid):
+    """Still alive and still a ghostty process (guards against pid reuse)."""
+    try:
+        pid = int(pid)
+        if pid <= 1:
+            return False
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=3).stdout.strip()
+        return bool(_GHOSTTY_EXE_RE.match(out))
+    except Exception:
+        return False
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def hs_focus(**params):
+    """GET Hammerspoon's /focus with the given params. Never raises:
+    {ok, method} from HS, or {ok: False, error, hs_unreachable: True}."""
+    q = "&".join(f"{k}={quote(str(v))}" for k, v in params.items() if v not in (None, ""))
+    try:
+        url = f"http://127.0.0.1:{HS_FOCUS_PORT}/focus?{q}"
         with urllib.request.urlopen(url, timeout=3.0) as r:
             return json.loads(r.read().decode())
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"Hammerspoon unreachable ({e})", "hs_unreachable": True}
+
+
+def focus_or_launch(p, host=None, force=False):
+    """Launcher card click: focus the project's existing window on `host`
+    (found by its exact --title in `ps`), else open a new one. `force` (⌥-click)
+    always opens a new window. Raises ValueError for an impossible host."""
+    kw = resolve_launch(p, host)
+    res = {"ok": False, "title": kw.get("title") or ""}
+    target = host or project_home(p)
+    # Generic ssh remotes aren't "local"/"mini"; don't filter those by host.
+    host_filter = None if _is_generic_remote(p) else target
+    if not force:
+        for t in window_title_candidates(p, host):
+            pid = find_ghostty_pid(t, host=host_filter)
+            if not pid:
+                continue
+            r = hs_focus(pid=pid)
+            if r.get("ok"):
+                return {"ok": True, "focused": True, "pid": pid, "title": t,
+                        "method": r.get("method", "pid")}
+            # Window exists but couldn't be raised: say why, then launch.
+            res.update(existing_pid=pid,
+                       focus_error=r.get("error") or "Hammerspoon couldn't focus the window",
+                       hs_unreachable=bool(r.get("hs_unreachable")))
+            break
+    ok = launch_ghostty(**kw)
+    res.update(ok=ok, launched=ok)
+    return res
+
+
+def _project_for_cwd(cwd):
+    """Launcher project whose directory contains `cwd` (longest wins),
+    ignoring catch-all projects rooted at ~ or /."""
+    cwd = os.path.expanduser((cwd or "").rstrip("/"))
+    best, blen = None, -1
+    for p in load_config():
+        if not isinstance(p, dict) or _is_generic_remote(p) or not p.get("directory"):
+            continue
+        d = project_path(p)
+        if d in (HOME_DIR, "/"):
+            continue
+        if (cwd == d or cwd.startswith(d + "/")) and len(d) > blen:
+            best, blen = p, len(d)
+    return best
+
+
+def _local_session(sid):
+    data = fetch_collector(LOCAL_COLLECTOR) or {}
+    for s in data.get("sessions", []):
+        if s.get("session_id") == sid:
+            return s
+    return {}
+
+
+def _is_mini_machine(mach):
+    target = _host_ssh_target(mach)
+    if not target:
+        return False
+    return target == MINI_SSH or _ssh_hostname(target) == _ssh_hostname(MINI_SSH)
+
+
+def focus_window(title, alt="", hint="", sid="", cwd="", mach=""):
+    """Focus the terminal window a Cockpit session lives in. Deterministic
+    joins first, fuzzy title needles last:
+
+    Local sessions (no `mach`):
+      1. the session's Ghostty ancestor pid (recorded by emit.py), if that
+         process is still alive and still ghostty;
+      2. its tty, when Claude runs outside Ghostty (iTerm2 tab join);
+      3. the cwd's launcher project → its Laptop window's exact --title (ps);
+      4. Hammerspoon title needles: hint (fresh ai-title), title, alt.
+    Remote sessions (`mach` = cockpit host name):
+      1. on Minerva: cwd → launcher project → its Minerva window's exact
+         --title on this laptop (ps);
+      2. the host's launcher window (`title` = launch_title) by exact --title;
+      3. needles title, alt, hint, then the interactive `ssh <target>` owner.
+    Always returns JSON; broken HS → {ok: false}."""
+    is_local = not mach
+    tried = set()
+
+    def via_pid(pid, how):
+        if not pid or pid in tried or not _is_ghostty_pid(pid):
+            return None
+        tried.add(pid)
+        r = hs_focus(pid=pid)
+        if r.get("ok"):
+            return dict(r, via=how, pid=pid)
+        return None
+
+    def via_titles(titles, how):
+        for t in titles:
+            for pid in find_ghostty_pids(t):
+                r = via_pid(pid, how)
+                if r:
+                    return r
+        return None
+
+    if is_local:
+        sess = _local_session(sid) if sid else {}
+        r = via_pid(sess.get("ghostty_pid"), "ghostty_ancestor")
+        if r:
+            return r
+        cpid, tty = sess.get("claude_pid"), (sess.get("tty") or "").strip()
+        if cpid and tty and not sess.get("ghostty_pid") and _pid_alive(cpid):
+            r = hs_focus(tty=tty)
+            if r.get("ok"):
+                return dict(r, via="tty")
+        p = _project_for_cwd(cwd)
+        if p and "local" in project_hosts(p):
+            r = via_titles(window_title_candidates(p, "local"), "project_title")
+            if r:
+                return r
+    else:
+        if _is_mini_machine(mach):
+            p = _project_for_cwd(cwd)
+            if p and "mini" in project_hosts(p):
+                r = via_titles(window_title_candidates(p, "mini"), "project_title")
+                if r:
+                    return r
+        if title:
+            r = via_titles([title], "launch_title")
+            if r:
+                return r
+
+    fresh = transcript_hint(cwd, sid) if is_local else ""
+    hint = fresh or hint
+    ssh_target = _host_ssh_target(mach) if mach else ""
+    if not (title or alt or hint or ssh_target):
+        return {"ok": False, "error": "no window found"}
+    # Needle priority. For LOCAL sessions the freshest ai-title (hint) is the
+    # strongest needle: an unlocked window carries that exact title, while the
+    # launcher title of a session cwd-joined to a broad DIRECTORY project could
+    # match an unrelated locked window. Remote sessions keep title-first (their
+    # locked host-window title), then the ssh-process discovery fallback.
+    order = "hint,title,alt" if is_local else "title,alt,hint"
+    r = hs_focus(title=title or "", alt=alt or "", hint=hint or "",
+                 ssh=ssh_target or "", order=order)
+    return dict(r, via="needles") if r.get("ok") else r
 
 
 # ---- Rotating dark-theme background palettes --------------------------------
@@ -2338,6 +2600,81 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .move-log { margin-top: 0.75rem; font-size: 0.78rem; max-height: 260px; overflow-y: auto;
                     background: #0f172a; border-radius: 8px; padding: 0.6rem 0.75rem; }
         .move-log:empty { display: none; }
+
+        /* ---- Launcher: two columns, Laptop | Minerva ---------------------
+           Each project appears once, in its home column, grouped into compact
+           area rows. Tiles are small (icon + name); secondary actions live in
+           a hover row. Under 900px the columns stack, Minerva on top. */
+        .lcols { display: grid; grid-template-columns: 1fr 1fr; gap: 1.1rem; align-items: start; }
+        .lcol { background: rgba(10,10,22,0.42); border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 14px; padding: 0.55rem 0.7rem 0.7rem; min-width: 0;
+                transition: border-color .15s, box-shadow .15s; }
+        .lcol[data-host="mini"] { border-color: rgba(159,180,208,0.28);
+                box-shadow: inset 0 0 0 1px rgba(10,20,40,0.25), 0 0 18px rgba(159,180,208,0.07); }
+        .lcol.drop-move { border-color: #fbbf24; box-shadow: 0 0 0 2px rgba(251,191,36,0.55), 0 0 24px rgba(251,191,36,0.25); }
+        .lcol.drop-move::after { content: attr(data-move-hint); display: block; text-align: center;
+                font-size: 0.75rem; color: #fbbf24; padding-top: 0.4rem; }
+        .lcol-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+                     min-height: 30px; margin-bottom: 0.35rem; }
+        .lcol-title { font-size: 0.95rem; font-weight: 700; color: #e2e8f0; letter-spacing: 0.02em; white-space: nowrap; }
+        .lcol[data-host="mini"] .lcol-title { color: #dbe6f5; text-shadow: 0 0 8px rgba(159,180,208,0.45); }
+        .lcol-head .n { font-size: 0.72rem; color: #64748b; font-weight: 600; }
+        .lcol-head .spacer { flex: 1; }
+        .lcol-add { background: rgba(255,255,255,0.07); border: 1px dashed rgba(255,255,255,0.22);
+                    color: #94a3b8; border-radius: 999px; font-size: 0.72rem; padding: 2px 9px; cursor: pointer; }
+        .lcol-add:hover { color: #fff; border-color: rgba(255,255,255,0.45); }
+        .lcol-portal { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; width: 100%;
+                       font-size: 0.72rem; padding: 0.3rem 0.5rem; border-radius: 9px;
+                       background: rgba(159,180,208,0.07); margin-bottom: 0.1rem; }
+        .lcol-portal .reach { width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+                              border: 1.5px solid #64748b; margin-right: 4px; vertical-align: -1px; }
+        .lcol-portal .reach.up { background: #4ade80; border-color: #4ade80; box-shadow: 0 0 6px #4ade80; }
+        .lcol-portal .reach.down { border-color: #f87171; }
+        .lcol-portal .vpn-strip { gap: 0.7rem; font-size: 0.72rem; flex-wrap: wrap; }
+        .arow { display: flex; gap: 0.5rem; align-items: stretch; padding: 0.3rem 0;
+                border-top: 1px solid rgba(255,255,255,0.05); }
+        .lcol-head + .arow { border-top: none; }
+        .arow-label { flex: 0 0 78px; font-size: 0.6rem; letter-spacing: 0.08em; overflow: hidden; text-transform: uppercase;
+                      color: #7c89a3; font-weight: 700; padding-top: 0.45rem; line-height: 1.25; }
+        .arow-label .n { display: block; opacity: 0.55; letter-spacing: 0.04em; margin-top: 2px; }
+        .arow.empty { display: none; }
+        body.drag-host-local .lcol[data-host="local"] .arow.empty,
+        body.drag-host-mini .lcol[data-host="mini"] .arow.empty { display: flex; }
+        #cards .cards { flex: 1; min-width: 0; display: grid; gap: 0.5rem;
+                        grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); min-height: 40px;
+                        border-radius: 12px; }
+        .arow.empty .cards { border: 2px dashed rgba(255,255,255,0.14); }
+        #cards .card { min-height: 96px; padding: 0.55rem 0.4rem 0.5rem; border-radius: 12px; border-width: 1.5px; }
+        #cards .card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
+        #cards .card-icon { font-size: 1.75rem; margin-bottom: 0.3rem; line-height: 1.1; }
+        #cards .card-name { font-size: 0.8rem; font-weight: 650; line-height: 1.2; margin: 0;
+                            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+                            overflow: hidden; word-break: break-word; }
+        #cards .project-card { padding-bottom: 0.5rem; }
+        #cards .card-status { top: 5px; left: 6px; bottom: auto; gap: 4px; }
+        #cards .card-live { width: 8px; height: 8px; }
+        #cards .card-vpn { font-size: 0.58rem; padding: 0 4px; }
+        #cards .card-warn { font-size: 0.72rem; }
+        .card-mark { position: absolute; top: 4px; right: 6px; font-size: 0.58rem; font-weight: 700;
+                     letter-spacing: 0.06em; padding: 1px 5px; border-radius: 999px; opacity: 0.85;
+                     background: rgba(12,14,22,0.6); color: #cbd5e1; border: 1px solid rgba(203,213,225,0.25); }
+        .card-mark.other { letter-spacing: 0; padding: 0 4px; font-size: 0.62rem; opacity: 0.55; }
+        .card-hover { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 3px;
+                      justify-content: center; padding: 4px 3px 4px; border-radius: 0 0 10px 10px;
+                      background: linear-gradient(to top, rgba(0,0,0,0.72), rgba(0,0,0,0.35) 70%, transparent);
+                      opacity: 0; pointer-events: none; transition: opacity .12s; }
+        #cards .card:hover .card-hover { opacity: 1; pointer-events: auto; }
+        .card-hover button { background: rgba(255,255,255,0.14); border: none; color: #fff; cursor: pointer;
+                             border-radius: 6px; font-size: 0.68rem; line-height: 1; padding: 4px 6px; white-space: nowrap; }
+        .card-hover button:hover { background: rgba(255,255,255,0.32); }
+        #cards .card.flash { animation: cardflash .7s ease-out; }
+        @keyframes cardflash { 0% { box-shadow: 0 0 0 3px #fff, 0 0 22px rgba(255,255,255,0.7); }
+                               100% { box-shadow: 0 0 0 0 transparent; } }
+        .lcols-empty { grid-column: 1 / -1; }
+        @media (max-width: 900px) {
+            .lcols { grid-template-columns: 1fr; }
+            .lcol[data-host="mini"] { order: -1; }
+        }
         .move-log .ms { margin: 0.2rem 0; white-space: pre-wrap; word-break: break-word; }
         .move-log .ms.bad { color: #fca5a5; }
         .move-log .ms b { color: #e2e8f0; }
@@ -3031,17 +3368,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div id="view-launcher" style="display:none">
-            <div class="launcher-bar">
-                <div class="seg" id="launcher-filter">
-                    <button data-f="all" onclick="setLauncherFilter('all')">All</button>
-                    <button data-f="mini" onclick="setLauncherFilter('mini')">🦉 Minerva</button>
-                    <button data-f="local" onclick="setLauncherFilter('local')">💻 Laptop</button>
-                </div>
-                <span class="mini-status" id="mini-status"></span>
-                <span class="vpn-strip" id="vpn-strip"></span>
-            </div>
             <div class="vpn-toast" id="vpn-toast"></div>
-            <div id="cards"></div>
+            <div id="cards" class="lcols"></div>
         </div>
 
         <div id="view-status" style="display:none">
@@ -3228,7 +3556,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 ? `<span class="loc-badge minerva" title="lives on Minerva (the Mac mini)"><span class="em">🦉</span>MINERVA</span>`
                 : `<span class="loc-badge laptop" title="lives on the Laptop"><span class="em">💻</span>LAPTOP</span>`;
         }
-        let launcherFilter = localStorage.getItem('launcherFilter') || 'all';
         let miniInfo = null;
         const VPN_KEYS = ['cxro', 'euvtech'];
         const VPN_LABEL = { cxro: 'CXRO', euvtech: 'euvtech' };
@@ -3252,97 +3579,112 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return homeOf(p) === 'mini' ? 'local' : 'mini';
         }
         function areaOf(p) { return AREAS.some(a => a[0] === p.area) ? p.area : 'personal'; }
-        function passesFilter(p) { return launcherFilter === 'all' || homeOf(p) === launcherFilter; }
-
-        function setLauncherFilter(f) {
-            launcherFilter = f;
-            localStorage.setItem('launcherFilter', f);
-            renderCards();
-        }
+        // Launcher column a project lives in: Minerva for mini-home projects,
+        // the Laptop for everything else (incl. generic ssh remotes).
+        function colOf(p) { return homeOf(p) === 'mini' ? 'mini' : 'local'; }
 
         function projectCardHtml(p, i) {
             const home = homeOf(p);
             const other = otherHostOf(p);
-            const loc = home === 'remote'
-                ? `<span class="loc-badge remote" title="ssh ${escapeHtml(p.ssh)}">🌐 ${escapeHtml(p.ssh)}</span>`
-                : locBadgeHtml(home);
             const live = home === 'mini'
                 ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking Minerva…"></span>` : '';
             const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none" onclick="event.stopPropagation(); openSyncFromWarn(${i})">⚠️</span>` : '';
             const vpn = needsVpnOf(p).length
                 ? `<span class="card-vpn" data-vpn="${escapeHtml(p.name)}" title="needs VPN: ${needsVpnOf(p).map(v => VPN_LABEL[v]).join(', ')}">🔐</span>` : '';
+            // Small corner mark: "ssh" for generic remotes; for two-host
+            // projects a faint glyph of the OTHER host it can also run on.
+            const mark = home === 'remote'
+                ? `<span class="card-mark" title="ssh ${escapeHtml(p.ssh)}">ssh</span>`
+                : other ? `<span class="card-mark other" title="can also run on ${HOST_NAME[other]}">${other === 'mini' ? '🦉' : '💻'}</span>` : '';
             // Buttons inside the draggable card: suspend the card's drag while
             // pressed so a click never turns into a reorder.
             const noDrag = `draggable="false" onpointerdown="this.closest('.card').draggable=false" onpointerup="this.closest('.card').draggable=true" onpointerleave="this.closest('.card').draggable=true"`;
-            const alt = other
-                ? `<div class="card-actions"><button class="card-alt" ${noDrag} onclick="event.stopPropagation(); launch(${i}, '${other}')" title="launch on ${HOST_NAME[other]} instead">open on ${HOST_NAME[other]}</button>` +
-                  `<button class="card-alt card-sync" ${noDrag} onclick="event.stopPropagation(); openSyncModal(${i})" title="sync the Laptop and Minerva copies (home stays ${HOST_NAME[home]})">⇄</button></div>` : '';
-            const path = home === 'remote' ? 'SSH: ' + escapeHtml(p.ssh) : escapeHtml(truncatePath(p.directory || ''));
+            const hover = `<div class="card-hover">` +
+                (other ? `<button ${noDrag} onclick="event.stopPropagation(); launch(${i}, '${other}', event)" title="focus or open its ${HOST_NAME[other]} window (⌥-click: always a new window)">${other === 'mini' ? '🦉' : '💻'} ${HOST_NAME[other]}</button>` +
+                         `<button ${noDrag} onclick="event.stopPropagation(); openSyncModal(${i})" title="sync the Laptop and Minerva copies (home stays ${HOST_NAME[home]})">⇄</button>` : '') +
+                `<button ${noDrag} onclick="event.stopPropagation(); openEditModal(${i})" title="edit">✎</button>` +
+                `<button ${noDrag} onclick="event.stopPropagation(); openInfo(${i})" title="project info &amp; history">ℹ</button>` +
+                `</div>`;
+            const where = home === 'remote' ? 'ssh ' + p.ssh : (HOST_NAME[home] || '');
+            const path = home === 'remote' ? `${p.ssh}:${p.directory || '~'}` : (p.directory || '');
+            const tip = `${p.name}\n${path}\n\nClick: focus its ${where} window, or open one · ⌥-click: new window · drag to reorder`;
             return `
-                <div class="card project-card${passesFilter(p) ? '' : ' filtered'}${home === 'mini' ? ' home-minerva' : ''}" draggable="true" data-index="${i}" data-area="${areaOf(p)}" title="Click to launch on ${HOST_NAME[home] || 'the remote host'} · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
-                    <button class="card-info" title="Project info & history" onclick="event.stopPropagation(); openInfo(${i})">ℹ️</button>
-                    <button class="card-edit" onclick="event.stopPropagation(); openEditModal(${i})">Edit</button>
-                    <div class="card-icon">${p.icon || '📁'}</div>
-                    <div class="card-name">${escapeHtml(p.name)}</div>
-                    <div class="card-path">${path}</div>
-                    ${alt}
+                <div class="card project-card" draggable="true" data-index="${i}" data-area="${areaOf(p)}" data-host="${colOf(p)}" title="${escapeHtml(tip)}" style="background: ${escapeHtml(p.background)}; color: ${escapeHtml(p.foreground || '#ffffff')}" onclick="launch(${i}, null, event)">
                     <div class="card-status">${live}${warn}${vpn}</div>
-                    ${loc}
+                    ${mark}
+                    <div class="card-icon">${escapeHtml(p.icon || '📁')}</div>
+                    <div class="card-name">${escapeHtml(p.name)}</div>
+                    ${hover}
                 </div>`;
+        }
+
+        function launcherColumnHtml(host) {
+            const items = (projects || []).map((p, i) => [p, i]).filter(([p]) => colOf(p) === host);
+            const rows = AREAS.map(([key, label]) => {
+                const inArea = items.filter(([p]) => areaOf(p) === key);
+                return `
+                    <div class="arow${inArea.length ? '' : ' empty'}" data-area="${key}">
+                        <div class="arow-label">${label}<span class="n">${inArea.length || ''}</span></div>
+                        <div class="cards" data-area="${key}" data-host="${host}">${inArea.map(([p, i]) => projectCardHtml(p, i)).join('')}</div>
+                    </div>`;
+            }).join('');
+            const head = host === 'mini'
+                ? `<div class="lcol-head">
+                        <span class="lcol-title">🦉 Minerva</span><span class="n">${items.length}</span>
+                        <span class="spacer"></span>
+                        <button class="lcol-add" onclick="openAddModal('mini')" title="add a project that lives on Minerva">＋ Add</button>
+                        <div class="lcol-portal">
+                            <span class="mini-status" id="mini-status"></span>
+                            <span class="vpn-strip" id="vpn-strip"></span>
+                        </div>
+                   </div>`
+                : `<div class="lcol-head">
+                        <span class="lcol-title">💻 Laptop</span><span class="n">${items.length}</span>
+                        <span class="spacer"></span>
+                        <button class="lcol-add" onclick="openAddModal('local')" title="add a project">＋ Add</button>
+                   </div>`;
+            return `<section class="lcol" data-host="${host}">${head}${rows}</section>`;
         }
 
         function renderCards() {
             const container = document.getElementById('cards');
             if (!container) return;
-            document.querySelectorAll('#launcher-filter button').forEach(b =>
-                b.classList.toggle('active', b.dataset.f === launcherFilter));
-            const addCard = `
-                <div class="cards"><div class="card add-card" onclick="openAddModal()">
-                    <div class="card-icon">+</div>
-                    <div class="card-name">Add Project</div>
-                </div></div>`;
-            if (!projects || projects.length === 0) {
-                container.innerHTML = addCard;
-                return;
-            }
-            container.innerHTML = AREAS.map(([key, label]) => {
-                const items = projects.map((p, i) => [p, i]).filter(([p]) => areaOf(p) === key);
-                const shown = items.filter(([p]) => passesFilter(p)).length;
-                return `
-                <section class="area-section${shown ? '' : ' empty'}" data-area="${key}">
-                    <div class="area-head">${label}<span class="n">${shown}</span></div>
-                    <div class="cards" data-area="${key}">${items.map(([p, i]) => projectCardHtml(p, i)).join('')}</div>
-                </section>`;
-            }).join('') + addCard;
+            container.innerHTML = launcherColumnHtml('local') + launcherColumnHtml('mini');
             wireProjectDrag(container);
             applyMiniInfo();
         }
 
         // Drag a project card onto another to move it before/after that card
         // (by which half of the target the pointer is over), or onto an area
-        // section's empty space to append it there. Dropping into another
-        // section changes the project's area. Saved to the config immediately.
+        // row's empty space to append it there. Dropping into another area
+        // row changes the project's area. Saved to the config immediately.
+        // Dropping onto the OTHER column never moves anything by itself: it
+        // opens the Move flow (edit modal → Move panel, dry-run check first).
         let dragFrom = null;
         function wireProjectDrag(container) {
-            const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after, .drop-zone')
-                .forEach(el => el.classList.remove('drop-before', 'drop-after', 'drop-zone'));
+            const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after, .drop-zone, .drop-move')
+                .forEach(el => el.classList.remove('drop-before', 'drop-after', 'drop-zone', 'drop-move'));
             const finish = async () => { renderCards(); await saveProjects(); };
+            const dragCol = () => dragFrom === null ? null : colOf(projects[dragFrom]);
+            const endDrag = () => {
+                document.body.classList.remove('proj-dragging', 'drag-host-local', 'drag-host-mini');
+                clearMarks();
+                dragFrom = null;
+            };
             container.querySelectorAll('.project-card').forEach(card => {
                 card.addEventListener('dragstart', e => {
                     dragFrom = parseInt(card.dataset.index);
                     card.classList.add('dragging');
-                    document.body.classList.add('proj-dragging');
+                    document.body.classList.add('proj-dragging', 'drag-host-' + colOf(projects[dragFrom]));
                     e.dataTransfer.effectAllowed = 'move';
                     e.dataTransfer.setData('text/plain', String(dragFrom));
                 });
                 card.addEventListener('dragend', () => {
                     card.classList.remove('dragging');
-                    document.body.classList.remove('proj-dragging');
-                    clearMarks();
-                    dragFrom = null;
+                    endDrag();
                 });
                 card.addEventListener('dragover', e => {
-                    if (dragFrom === null) return;
+                    if (dragFrom === null || card.dataset.host !== dragCol()) return;  // other column: bubbles to .lcol
                     e.preventDefault();
                     e.stopPropagation();
                     e.dataTransfer.dropEffect = 'move';
@@ -3353,16 +3695,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         card.classList.add(after ? 'drop-after' : 'drop-before');
                 });
                 card.addEventListener('drop', async e => {
+                    if (dragFrom === null || card.dataset.host !== dragCol()) return;
                     e.preventDefault();
                     e.stopPropagation();
-                    if (dragFrom === null) return;
                     const to = parseInt(card.dataset.index);
                     const r = card.getBoundingClientRect();
                     const after = (e.clientX - r.left) > r.width / 2;
                     const from = dragFrom;
-                    dragFrom = null;
-                    document.body.classList.remove('proj-dragging');
-                    clearMarks();
+                    endDrag();
                     if (to === from) return;
                     const area = card.dataset.area;
                     const [moved] = projects.splice(from, 1);
@@ -3373,11 +3713,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     await finish();
                 });
             });
-            // Dropping on a section's empty space: append to that area.
+            // Dropping on an area row's empty space: append to that area.
             container.querySelectorAll('.cards[data-area]').forEach(grid => {
                 grid.addEventListener('dragover', e => {
-                    if (dragFrom === null) return;
+                    if (dragFrom === null || grid.dataset.host !== dragCol()) return;
                     e.preventDefault();
+                    e.stopPropagation();
                     e.dataTransfer.dropEffect = 'move';
                     clearMarks();
                     grid.classList.add('drop-zone');
@@ -3386,21 +3727,63 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     if (!grid.contains(e.relatedTarget)) grid.classList.remove('drop-zone');
                 });
                 grid.addEventListener('drop', async e => {
+                    if (dragFrom === null || grid.dataset.host !== dragCol()) return;
                     e.preventDefault();
-                    if (dragFrom === null) return;
+                    e.stopPropagation();
                     const area = grid.dataset.area;
                     const from = dragFrom;
-                    dragFrom = null;
-                    document.body.classList.remove('proj-dragging');
-                    clearMarks();
+                    endDrag();
                     const [moved] = projects.splice(from, 1);
                     moved.area = area;
                     let last = -1;
-                    projects.forEach((p, i) => { if (areaOf(p) === area) last = i; });
+                    projects.forEach((p, i) => { if (areaOf(p) === area && colOf(p) === colOf(moved)) last = i; });
+                    if (last < 0) projects.forEach((p, i) => { if (areaOf(p) === area) last = i; });
                     projects.splice(last >= 0 ? last + 1 : projects.length, 0, moved);
                     await finish();
                 });
             });
+            // The OTHER column: highlight, and on drop open the Move flow.
+            container.querySelectorAll('.lcol').forEach(col => {
+                col.addEventListener('dragover', e => {
+                    if (dragFrom === null || col.dataset.host === dragCol()) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (!col.classList.contains('drop-move')) {
+                        clearMarks();
+                        const p = projects[dragFrom];
+                        col.dataset.moveHint = otherHostOf(p) === col.dataset.host
+                            ? `drop to move ${p.name} to ${HOST_NAME[col.dataset.host]}… (opens the Move check)`
+                            : `${p.name} can't live on ${HOST_NAME[col.dataset.host]}`;
+                        col.classList.add('drop-move');
+                    }
+                });
+                col.addEventListener('dragleave', e => {
+                    if (!col.contains(e.relatedTarget)) col.classList.remove('drop-move');
+                });
+                col.addEventListener('drop', e => {
+                    if (dragFrom === null || col.dataset.host === dragCol()) return;
+                    e.preventDefault();
+                    const from = dragFrom;
+                    endDrag();
+                    openMoveFlow(from, col.dataset.host);
+                });
+            });
+        }
+
+        // Cross-column drop: open the project's edit modal with the Move panel
+        // showing (nothing moves until the user runs Check / Move there).
+        function openMoveFlow(index, host) {
+            const p = projects[index];
+            if (!p) return;
+            if (otherHostOf(p) !== host) {
+                const why = homeOf(p) === 'remote' ? `it's an ssh project (${p.ssh})`
+                    : `its hosts are ${hostsOf(p).map(h => HOST_NAME[h]).join(', ')}`;
+                showVpnToast(null, `${p.name} can't move to ${HOST_NAME[host]}: ${why}. Edit the project to change that.`);
+                return;
+            }
+            openEditModal(index);
+            document.getElementById('move-panel').style.display = '';
+            document.getElementById('move-group').scrollIntoView({ block: 'center' });
         }
 
         // Live mini state: dots on mini-home cards + ⚠️ when the non-home copy
@@ -3410,10 +3793,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const d = miniInfo;
             const st = document.getElementById('mini-status');
             if (st) {
-                if (!d || d.pending) st.textContent = 'Minerva: checking…';
-                else if (!d.reachable) st.textContent = 'Minerva: unreachable';
+                if (!d || d.pending) st.innerHTML = '<span class="reach"></span>checking…';
+                else if (!d.reachable) st.innerHTML = '<span class="reach down"></span>unreachable';
                 else { const n = Object.keys(d.sessions || {}).length;
-                       st.textContent = `Minerva: ${n} tmux session${n === 1 ? '' : 's'}`; }
+                       st.innerHTML = `<span class="reach up"></span>reachable · ${n} tmux session${n === 1 ? '' : 's'}`; }
             }
             document.querySelectorAll('#cards [data-live]').forEach(el => {
                 const name = el.dataset.live;
@@ -3493,7 +3876,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!el) return;
             const d = miniInfo;
             if (!d || d.pending || !d.reachable) { el.innerHTML = ''; return; }
-            el.innerHTML = '<span class="vpn-pre" title="these VPNs run on Minerva, not the Laptop">Minerva VPNs:</span>' + VPN_KEYS.map(v => {
+            el.innerHTML = '<span class="vpn-pre" title="these VPNs run on Minerva, not the Laptop">VPNs:</span>' + VPN_KEYS.map(v => {
                 const st = vpnState(v);
                 const dot = st === 'up' ? 'up' : st === 'down' ? 'down' : st === 'unknown' ? 'unknown' : 'pending';
                 const extra = (v === 'euvtech' && (st === 'up' || st === 'starting' || st === 'auth_pending'))
@@ -3588,26 +3971,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         // The server resolves how to launch (laptop dir / mini mosh+tmux /
-        // generic ssh) from the saved config; host defaults to the home.
-        async function launch(index, host) {
+        // generic ssh) from the saved config; host defaults to the home. An
+        // existing window for that project+host is focused instead of opening
+        // a duplicate; ⌥-click (Option/Alt) always opens a new window.
+        async function launch(index, host, ev) {
             const p = projects[index];
             if (!p) return;
+            const force = !!(ev && ev.altKey);
             const res = await fetch('/api/launch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name: p.name, host: host || null })
+                body: JSON.stringify({ name: p.name, host: host || null, force })
             });
-            if (!res.ok) {
-                const r = await res.json().catch(() => ({}));
-                alert('Launch failed: ' + (r.error || res.status));
+            const r = await res.json().catch(() => ({}));
+            if (!res.ok || !r.ok) {
+                alert('Launch failed: ' + (r.error || r.focus_error || res.status));
             } else {
+                const card = document.querySelector(`#cards .project-card[data-index="${index}"]`);
+                if (card) { card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash'); }
+                if (r.focus_error)
+                    showVpnToast(null, `${p.name}: its window is open but couldn't be focused ` +
+                        `(${r.focus_error}), so a new one was opened.` +
+                        (r.hs_unreachable ? ' Is Hammerspoon running?' : ''));
                 const need = needsVpnOf(p);
-                if (need.some(v => vpnState(v) !== 'up')) showVpnToast(need, '', p.name);
+                if (!r.focused && need.some(v => vpnState(v) !== 'up')) showVpnToast(need, '', p.name);
             }
-            if (homeOf(p) === 'mini' || host === 'mini') setTimeout(pollMini, 4000);
+            if (!r.focused && (homeOf(p) === 'mini' || host === 'mini')) setTimeout(pollMini, 4000);
         }
 
-        function openAddModal() {
+        function openAddModal(home) {
             document.getElementById('modal-title').textContent = 'Add Project';
             document.getElementById('edit-index').value = -1;
             document.getElementById('project-name').value = '';
@@ -3616,7 +4008,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-ssh').value = '';
             document.getElementById('project-tmux').checked = false;
             document.getElementById('project-mosh').checked = false;
-            setExtraFields({ area: 'personal', home: 'local' }, false);
+            setExtraFields({ area: 'personal', home: home === 'mini' ? 'mini' : 'local' }, false);
             document.getElementById('project-bg').value = '#1a1a2e';
             document.getElementById('project-bg-picker').value = '#1a1a2e';
             document.getElementById('project-fg').value = '#ffffff';
@@ -4693,11 +5085,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let dragEl = null;
         let justDragged = false;  // suppress the click that trails a drag-reorder
 
-        // Raise the terminal window for a card, using its candidate needles
-        // (stamped title, cwd basename, AI task summary) in order. For LOCAL
-        // sessions sid+cwd let the server re-read the freshest AI summary from
-        // the transcript at click time; remote transcripts live on the VPS, so
-        // remote cards rely on the stored hint (lags at most one hook event).
+        // Raise the terminal window for a card. The server tries deterministic
+        // joins first (the session's Ghostty ancestor pid / tty recorded by the
+        // hook, then the cwd's launcher project window by exact --title), then
+        // these candidate needles (stamped title, cwd basename, AI task
+        // summary). For LOCAL sessions sid+cwd also let the server re-read the
+        // freshest AI summary from the transcript at click time; remote
+        // transcripts live on the VPS, so remote cards rely on the stored hint.
         function sendFocus(card){
           if(!card || !card.classList.contains('focusable')) return;
           const pname = card.querySelector('.pname');
@@ -4705,8 +5099,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           fetch('/api/focus?title=' + encodeURIComponent(card.dataset.ft || '')
                 + '&alt=' + encodeURIComponent(card.dataset.fa || '')
                 + '&hint=' + encodeURIComponent(card.dataset.fh || '')
-                + '&sid=' + encodeURIComponent(isLocal ? (card.dataset.sid || '') : '')
-                + '&cwd=' + encodeURIComponent(isLocal ? ((pname && pname.dataset.cwd) || '') : '')
+                + '&sid=' + encodeURIComponent(card.dataset.sid || '')
+                + '&cwd=' + encodeURIComponent((pname && pname.dataset.cwd) || '')
                 + '&mach=' + encodeURIComponent(!isLocal ? (card.dataset.fm || '') : '')).catch(()=>{});
         }
         function wireCockpitCards(){
@@ -5462,14 +5856,16 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/launch" and "name" in json.loads(body or "{}"):
             # Launcher cards send {name, host?}; the server resolves where and
             # how (laptop dir / mini mosh+tmux / generic ssh) from the config.
+            # An existing window for that project+host is focused instead of
+            # opening a duplicate; {force: true} (⌥-click) always opens one.
             data = json.loads(body)
             p = find_project(data.get("name"))
             try:
                 if not p:
                     raise ValueError(f"no project named {data.get('name')!r}")
-                kw = resolve_launch(p, data.get("host") or None)
-                self._send_response(json.dumps({"ok": launch_ghostty(**kw)}),
-                                    "application/json")
+                res = focus_or_launch(p, data.get("host") or None,
+                                      force=bool(data.get("force")))
+                self._send_response(json.dumps(res), "application/json")
             except ValueError as e:
                 self._send_response(json.dumps({"ok": False, "error": str(e)}),
                                     "application/json", status=400)
