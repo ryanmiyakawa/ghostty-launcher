@@ -689,7 +689,7 @@ def _remote_path(directory):
 
 
 def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
-                 session=None):
+                 session=None, oneshot=False):
     """argv (after Ghostty's -e) for an ssh/mosh project.
 
     tmux=True attaches to (or creates) a persistent session named after the
@@ -698,7 +698,11 @@ def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
     ssh for mosh so the window itself also survives sleep / network changes.
     """
     cd = f"cd {_remote_path(directory)} && " if directory else ""
-    if tmux:
+    if oneshot and command:
+        # No tmux: run `command` once in this window, then stay in a login
+        # shell (e.g. a sudo command the user types a password into).
+        remote = f'{cd}{command}; exec "$SHELL" -l'
+    elif tmux:
         name = _tmux_session_name(session, None) if session else _tmux_session_name(title, directory)
         remote = f"{cd}exec tmux new-session -A -s {name}"
         if command:
@@ -722,7 +726,8 @@ def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
 
 
 def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None, command=None,
-                   tmux=False, transport="ssh", mosh_server=None, session=None):
+                   tmux=False, transport="ssh", mosh_server=None, session=None,
+                   oneshot=False):
     # Only expand ~ locally. For ssh entries `directory` is a remote path, so
     # leave ~ intact and let the remote shell expand it against its own $HOME.
     if not ssh:
@@ -751,7 +756,7 @@ def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=
         # _remote_argv for the plain / tmux / mosh variants.
         cmd.append("-e")
         cmd.extend(_remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
-                                session))
+                                session, oneshot))
     else:
         # Local directory
         cmd.append(f"--working-directory={directory}")
@@ -881,10 +886,79 @@ def claude_memory_key(path):
 # uncommitted changes). Requests only ever read the cache, never block on ssh.
 MINI_POLL_SECS = 15
 DIRTY_POLL_SECS = 60
-_mini_cache = {"reachable": None, "updated": 0, "sessions": {}, "dirty": {}}
+_mini_cache = {"reachable": None, "updated": 0, "sessions": {}, "dirty": {}, "vpns": None}
 _mini_lock = threading.Lock()
 _mini_wake = threading.Event()
 _CLAUDE_CMD = re.compile(r"^(claude|\d+\.\d+\.\d+)$")
+
+# ---- VPNs on the mini -----------------------------------------------------------
+# Both VPNs run on the mini. The same poll ssh call reports, per VPN, whether
+# its openvpn process exists and which interface routes to a host behind it;
+# for euvtech it also greps the VPN tmux pane for the SAML sign-in URL and
+# "Initialization Sequence Completed" lines. ([o]penvpn keeps pgrep -f from
+# matching this very script's command line.)
+VPN_EUVTECH_SESSION = "VPN-euvtech-mini"
+VPN_EUVTECH_PROJECT = "VPN euvtech"
+VPN_FAST_POLL_SECS = 4
+VPN_ACTION_FAST_SECS = 120        # poll fast this long after Connect/Restart
+_vpn_fast_until = 0.0
+_SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "-fish"}
+_VPN_SNIPPET = r"""
+_vif() { route -n get "$1" 2>/dev/null | awk '/interface:/{print $2; exit}'; }
+printf 'V\tcxro_proc\t%s\n' "$(pgrep -f '[o]penvpn --config .*rose\.ovpn' >/dev/null && echo 1 || echo 0)"
+printf 'V\tcxro_if\t%s\n' "$(_vif 192.168.1.50)"
+if pgrep -f '[o]penvpn --config .*euvtech' >/dev/null; then
+  printf 'V\teuv_proc\t1\n'
+  printf 'V\teuv_if\t%s\n' "$(_vif aires-compute-gateway.euvtech.com)"
+  tmux capture-pane -p -J -t {sess} -S -3000 2>/dev/null \
+    | grep -E 'WEB_AUTH|https://|Initialization Sequence Completed' | tail -n 60 | sed 's/^/VL\t/'
+else
+  printf 'V\teuv_proc\t0\n'
+fi
+""".replace("{sess}", VPN_EUVTECH_SESSION)
+# The SAML URL ends at whitespace, quotes, parens or angle brackets: openvpn
+# logs it wrapped in '...', and a trailing quote corrupts the RelayState.
+_SIGNIN_URL = re.compile(r"https://[^\s'\"()<>]+")
+
+
+def euvtech_state(proc, iface, pane_text):
+    """{state, signin_url?} for euvtech from the poll facts. Pure; unit-tested.
+
+    down: no openvpn. auth_pending: the newest sign-in URL comes after the
+    newest "Initialization Sequence Completed" (or nothing completed yet).
+    up: routed via a utun. starting: anything else.
+    """
+    if not proc:
+        return {"state": "down"}
+    url, url_i, done_i = None, -1, -1
+    for i, line in enumerate((pane_text or "").splitlines()):
+        if "Initialization Sequence Completed" in line:
+            done_i = i
+        if "WEB_AUTH" in line or "/saml/" in line:
+            found = _SIGNIN_URL.findall(line)
+            if found:
+                url, url_i = found[-1], i
+    if url and url_i > done_i:
+        return {"state": "auth_pending", "signin_url": url}
+    if (iface or "").startswith("utun"):
+        return {"state": "up"}
+    if done_i < 0:
+        return dict({"state": "auth_pending"}, **({"signin_url": url} if url else {}))
+    return {"state": "starting"}
+
+
+def _parse_vpn_lines(lines):
+    facts, pane = {}, []
+    for line in lines:
+        parts = line.split("\t", 2)
+        if parts[0] == "V" and len(parts) >= 2:
+            facts[parts[1]] = parts[2].strip() if len(parts) > 2 else ""
+        elif parts[0] == "VL":
+            pane.append(parts[1] if len(parts) > 1 else "")
+    cxro_up = facts.get("cxro_proc") == "1" and facts.get("cxro_if", "").startswith("utun")
+    return {"cxro": {"state": "up" if cxro_up else "down"},
+            "euvtech": euvtech_state(facts.get("euv_proc") == "1",
+                                     facts.get("euv_if", ""), "\n".join(pane))}
 
 
 def _run(argv, timeout=30, cwd=None):
@@ -940,10 +1014,11 @@ def _poll_mini_once(check_dirty):
     mini_t = [(n, path) for n, other, path in targets if other == "mini"]
     for i, (n, path) in enumerate(mini_t):
         script += _DIRTY_SNIPPET.format(q=shlex.quote(path), n=i) + "; "
-    script += "echo OK"
+    script += _VPN_SNIPPET + "\necho OK"
     rc, out = _run_on("mini", script, timeout=25)
     reachable = rc == 0 and "OK" in out.splitlines()
     sessions, dirty = {}, {}
+    vpns = _parse_vpn_lines(out.splitlines()) if reachable else None
     if reachable:
         for line in out.splitlines():
             parts = line.split("\t")
@@ -977,6 +1052,7 @@ def _poll_mini_once(check_dirty):
         _mini_cache["reachable"] = reachable
         _mini_cache["updated"] = time.time()
         _mini_cache["sessions"] = sessions if reachable else {}
+        _mini_cache["vpns"] = vpns
         if check_dirty:
             # Keep the laptop-side results even if the mini is unreachable.
             if not reachable:
@@ -996,8 +1072,16 @@ def _mini_poll_loop():
                 last_dirty = now
         except Exception as e:  # never let the poller die
             print(f"mini poll error: {e}")
-        _mini_wake.wait(MINI_POLL_SECS)
+        _mini_wake.wait(VPN_FAST_POLL_SECS if _vpn_fast() else MINI_POLL_SECS)
         _mini_wake.clear()
+
+
+def _vpn_fast():
+    """Poll every ~4 s while euvtech waits for sign-in or right after an action."""
+    with _mini_lock:
+        v = _mini_cache.get("vpns") or {}
+    return (v.get("euvtech", {}).get("state") == "auth_pending"
+            or time.time() < _vpn_fast_until)
 
 
 def start_mini_poller():
@@ -1010,7 +1094,9 @@ def mini_sessions():
         c = json.loads(json.dumps(_mini_cache))
     out = {"reachable": bool(c["reachable"]), "pending": c["reachable"] is None,
            "updated": c["updated"], "sessions": c["sessions"], "dirty": c["dirty"],
-           "projects": {}}
+           "vpns": c.get("vpns") or {"cxro": {"state": "unknown"},
+                                     "euvtech": {"state": "unknown"}},
+           "fast": _vpn_fast(), "projects": {}}
     for p in load_config():
         if not isinstance(p, dict) or "mini" not in project_hosts(p):
             continue
@@ -1022,6 +1108,110 @@ def mini_sessions():
             "claude": bool((s or {}).get("claude")),
         }
     return out
+
+
+# ---- VPN actions -----------------------------------------------------------------
+# Connect / Disconnect only ever touch the euvtech VPN tmux session, and only
+# when its pane is in the expected state; openvpn is never killed (Ctrl-C lets
+# it clean up its routes). cxro restart needs root, so it opens a window on
+# the mini where the user types the sudo password.
+_EUV_PANE = r"""
+s={sess}
+if ! tmux has-session -t "=$s" 2>/dev/null; then echo NOSESSION; exit 0; fi
+cmd=$(tmux display-message -p -t "=$s:" '#{{pane_current_command}}')
+tty=$(tmux display-message -p -t "=$s:" '#{{pane_tty}}')
+procs=$(ps -o command= -t "${{tty#/dev/}}" 2>/dev/null)
+running=0; pgrep -f '[o]penvpn --config .*euvtech' >/dev/null && running=1
+{action}
+"""
+_EUV_CONNECT = _EUV_PANE.format(sess=VPN_EUVTECH_SESSION, action=r"""
+if [ $running = 1 ]; then echo RUNNING; exit 0; fi
+if printf '%s\n' "$procs" | grep -qE 'euvtech-split|openvpn|^sudo'; then echo "BUSY $cmd"; exit 0; fi
+case "$cmd" in
+  zsh|-zsh|bash|-bash|sh|-sh|fish|-fish) tmux send-keys -t "=$s:" 'euvtech-split' Enter; echo SENT ;;
+  *) echo "BUSY $cmd" ;;
+esac
+""")
+_EUV_DISCONNECT = _EUV_PANE.format(sess=VPN_EUVTECH_SESSION, action=r"""
+if printf '%s\n' "$procs" | grep -q 'openvpn'; then tmux send-keys -t "=$s:" C-c; echo SENT
+elif [ $running = 1 ]; then echo ELSEWHERE
+else echo NOTRUNNING; fi
+""")
+
+
+def _vpn_kick():
+    """After an action: poll fast for a while, starting now."""
+    global _vpn_fast_until
+    _vpn_fast_until = time.time() + VPN_ACTION_FAST_SECS
+    _mini_wake.set()
+
+
+def _euvtech_project():
+    for p in load_config():
+        if isinstance(p, dict) and (project_tmux_session(p) == VPN_EUVTECH_SESSION
+                                    or p.get("name") == VPN_EUVTECH_PROJECT):
+            return p
+    return None
+
+
+def _open_euvtech_window():
+    p = _euvtech_project()
+    if not p:
+        return False
+    return launch_ghostty(**resolve_launch(p, "mini"))
+
+
+def vpn_euvtech_connect():
+    rc, out = _run_on("mini", _EUV_CONNECT, timeout=20)
+    last = (out.strip().splitlines() or [""])[-1].strip()
+    if rc != 0 or not last:
+        return {"ok": False, "error": "couldn't reach the mini"}
+    hint = "enter your sudo password in the VPN window"
+    if last == "BUSY" or last.startswith("BUSY "):
+        busy = last[5:].strip() or "something"
+        return {"ok": False, "error": f"the VPN window is busy ({busy}), not a bare "
+                                      "shell: check it and run euvtech-split yourself"}
+    if last == "NOSESSION":
+        if not _euvtech_project():
+            return {"ok": False, "error": f"no launcher project {VPN_EUVTECH_PROJECT!r}"}
+        ok = _open_euvtech_window()   # creates the session running euvtech-split
+        _vpn_kick()
+        return {"ok": ok, "started": "session", "hint": hint}
+    if last == "SENT":
+        ok = _open_euvtech_window()   # attach so the user can type the password
+        _vpn_kick()
+        return {"ok": ok, "started": "send-keys", "hint": hint}
+    if last == "RUNNING":
+        ok = _open_euvtech_window()
+        _vpn_kick()
+        return {"ok": ok, "started": None,
+                "hint": "euvtech openvpn is already running; opened the VPN window"}
+    return {"ok": False, "error": f"unexpected reply from the mini: {last[:80]}"}
+
+
+def vpn_euvtech_disconnect():
+    rc, out = _run_on("mini", _EUV_DISCONNECT, timeout=20)
+    last = (out.strip().splitlines() or [""])[-1].strip()
+    if rc != 0 or not last:
+        return {"ok": False, "error": "couldn't reach the mini"}
+    if last == "SENT":
+        _vpn_kick()
+        return {"ok": True, "hint": "sent Ctrl-C to the VPN window"}
+    if last == "ELSEWHERE":
+        return {"ok": False, "error": "euvtech openvpn isn't running in the "
+                                      f"{VPN_EUVTECH_SESSION} window; stop it where it runs"}
+    if last == "NOSESSION":
+        return {"ok": False, "error": f"no {VPN_EUVTECH_SESSION} session on the mini"}
+    return {"ok": False, "error": "euvtech openvpn isn't running"}
+
+
+def vpn_cxro_restart():
+    ok = launch_ghostty(
+        "~", "#0f2a1d", ssh=MINI_SSH, title="VPN cxro restart",
+        command="sudo launchctl kickstart -k system/com.rhmiyakawa.vpn-rose; echo done",
+        tmux=False, transport="mosh", mosh_server=MOSH_SERVER_DEFAULT, oneshot=True)
+    _vpn_kick()
+    return {"ok": ok, "hint": "enter your sudo password in the cxro restart window"}
 
 
 # ---- Move a project between laptop and mini ------------------------------------
@@ -1768,6 +1958,36 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                       border-radius: 999px; cursor: pointer; font-size: 0.8rem; }
         .seg button.active { background: rgba(255,255,255,0.16); color: #fff; }
         .mini-status { font-size: 0.75rem; color: #7c89a3; }
+        /* VPN strip + per-card 🔐 chip + launch toast */
+        .vpn-strip { display: inline-flex; gap: 0.9rem; align-items: center; font-size: 0.75rem; color: #94a3b8; }
+        .vpn-item { display: inline-flex; gap: 0.35rem; align-items: center; }
+        .vpn-item b { color: #cbd5e1; font-weight: 600; }
+        .vdot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid #64748b; display: inline-block; }
+        .vdot.up { background: #4ade80; border-color: #4ade80; box-shadow: 0 0 6px #4ade80; }
+        .vdot.down { border-color: #f87171; }
+        .vdot.pending { border-color: #fbbf24; background: linear-gradient(90deg, #fbbf24 50%, transparent 50%);
+                        box-shadow: 0 0 6px #fbbf24; animation: vpulse 1.4s ease-in-out infinite; }
+        .vdot.unknown { opacity: 0.4; border-style: dotted; }
+        @keyframes vpulse { 50% { opacity: 0.45; } }
+        .vpn-btn { background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18); color: #e2e8f0;
+                   border-radius: 999px; font-size: 0.7rem; padding: 2px 10px; cursor: pointer; }
+        .vpn-btn:hover { background: rgba(255,255,255,0.2); }
+        .vpn-btn.primary { background: #b45309; border-color: #f59e0b; color: #fff; }
+        .vpn-btn.primary:hover { background: #d97706; }
+        .vpn-btn.quiet { background: none; border-color: transparent; color: #7c89a3; padding: 2px 4px; }
+        .vpn-btn:disabled { opacity: 0.5; cursor: default; }
+        .card-vpn { font-size: 0.66rem; line-height: 1.4; padding: 1px 6px; border-radius: 999px;
+                    background: rgba(0,0,0,0.3); border: 1px solid rgba(148,163,184,0.5); }
+        .card-vpn.ok { border-color: #4ade80; box-shadow: 0 0 5px rgba(74,222,128,0.5); }
+        .card-vpn.bad { border-color: #fbbf24; background: rgba(180,83,9,0.45); }
+        .vpn-toast { position: fixed; right: 1.2rem; bottom: 1.2rem; z-index: 90; max-width: 420px;
+                     background: #1e293b; border: 1px solid #b45309; border-radius: 12px; padding: 0.8rem 1rem;
+                     box-shadow: 0 12px 30px rgba(0,0,0,0.5); font-size: 0.82rem; color: #e2e8f0;
+                     display: none; padding-right: 2rem; }
+        .vpn-toast.show { display: block; }
+        .vpn-toast .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; flex-wrap: wrap; }
+        .vpn-toast .x { position: absolute; top: 6px; right: 8px; background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 0.9rem; }
+        .vpn-toast .note { color: #94a3b8; font-size: 0.75rem; margin-top: 0.4rem; }
         .area-section { margin-bottom: 1.6rem; }
         .area-head { font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
                      color: #94a3b8; margin: 0 0 0.6rem 2px; font-weight: 600; }
@@ -2497,7 +2717,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <button data-f="local" onclick="setLauncherFilter('local')">💻 Local</button>
                 </div>
                 <span class="mini-status" id="mini-status"></span>
+                <span class="vpn-strip" id="vpn-strip"></span>
             </div>
+            <div class="vpn-toast" id="vpn-toast"></div>
             <div id="cards"></div>
         </div>
 
@@ -2548,6 +2770,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                             <option value="mini">🖥 Mini</option>
                         </select>
                     </div>
+                </div>
+
+                <div class="form-group">
+                    <label>Needs VPN (on the mini)</label>
+                    <div style="display:flex;gap:1.2rem">
+                        <label style="display:flex;gap:.45rem;align-items:center;font-weight:normal;">
+                            <input type="checkbox" class="needs-vpn" value="cxro" style="width:auto;"> CXRO (rose.lbl.gov)
+                        </label>
+                        <label style="display:flex;gap:.45rem;align-items:center;font-weight:normal;">
+                            <input type="checkbox" class="needs-vpn" value="euvtech" style="width:auto;"> euvtech
+                        </label>
+                    </div>
+                    <small style="color:#7c89a3;font-size:0.72rem;">Shows a 🔐 chip on the card and a reminder when launching while the VPN is down.</small>
                 </div>
 
                 <div class="form-group" id="move-group" style="display:none">
@@ -2646,6 +2881,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const HOST_NAME = { local: 'laptop', mini: 'mini' };
         let launcherFilter = localStorage.getItem('launcherFilter') || 'all';
         let miniInfo = null;
+        const VPN_KEYS = ['cxro', 'euvtech'];
+        const VPN_LABEL = { cxro: 'CXRO', euvtech: 'euvtech' };
+        function needsVpnOf(p) { return (Array.isArray(p.needs_vpn) ? p.needs_vpn : []).filter(v => VPN_KEYS.includes(v)); }
+        function vpnState(v) { return (((miniInfo || {}).vpns || {})[v] || {}).state || 'unknown'; }
 
         function isGenericRemote(p) { const s = (p.ssh || '').trim(); return !!s && s !== 'rm-mini'; }
         function homeOf(p) {
@@ -2681,6 +2920,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const live = home === 'mini'
                 ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking the mini…"></span>` : '';
             const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none">⚠️</span>` : '';
+            const vpn = needsVpnOf(p).length
+                ? `<span class="card-vpn" data-vpn="${escapeHtml(p.name)}" title="needs VPN: ${needsVpnOf(p).map(v => VPN_LABEL[v]).join(', ')}">🔐</span>` : '';
             const alt = other
                 ? `<button class="card-alt" draggable="false" onclick="event.stopPropagation(); launch(${i}, '${other}')" title="launch on the ${HOST_NAME[other]} instead">open on ${HOST_NAME[other]}</button>` : '';
             const path = home === 'remote' ? 'SSH: ' + escapeHtml(p.ssh) : escapeHtml(truncatePath(p.directory || ''));
@@ -2692,7 +2933,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <div class="card-name">${escapeHtml(p.name)}</div>
                     <div class="card-path">${path}</div>
                     ${alt}
-                    <div class="card-status">${live}${warn}</div>
+                    <div class="card-status">${live}${warn}${vpn}</div>
                     ${loc}
                 </div>`;
         }
@@ -2834,6 +3075,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     el.title = `tmux ${s ? s.session : ''} not running on the mini`;
                 }
             });
+            renderVpnStrip();
+            document.querySelectorAll('#cards [data-vpn]').forEach(el => {
+                const p = projects.find(x => x.name === el.dataset.vpn);
+                const need = p ? needsVpnOf(p) : [];
+                const down = need.filter(v => vpnState(v) !== 'up');
+                el.className = 'card-vpn ' + (down.length ? 'bad' : 'ok');
+                el.title = down.length
+                    ? 'needs VPN · not up: ' + down.map(v => `${VPN_LABEL[v]} (${VPN_STATE_TEXT[vpnState(v)] || vpnState(v)})`).join(', ')
+                    : 'needs VPN · all up: ' + need.map(v => VPN_LABEL[v]).join(', ');
+            });
             document.querySelectorAll('#cards [data-warn]').forEach(el => {
                 const w = d && (d.dirty || {})[el.dataset.warn];
                 el.style.display = w ? '' : 'none';
@@ -2846,10 +3097,110 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             catch (e) { miniInfo = { reachable: false }; }
             applyMiniInfo();
         }
-        setInterval(() => {
-            const v = document.getElementById('view-launcher');
-            if (v && v.style.display !== 'none' && !document.hidden) pollMini();
-        }, 15000);
+        // 15 s normally; ~4 s while euvtech waits for sign-in (or right after
+        // a VPN action) so the Sign in button shows up promptly.
+        let vpnFastUntil = 0;
+        function miniPollDelay() {
+            const e = vpnState('euvtech');
+            return (miniInfo && miniInfo.fast) || e === 'auth_pending' || e === 'starting'
+                   || Date.now() < vpnFastUntil ? 4000 : 15000;
+        }
+        (function miniPollLoop() {
+            setTimeout(async () => {
+                const v = document.getElementById('view-launcher');
+                if (v && v.style.display !== 'none' && !document.hidden) await pollMini();
+                miniPollLoop();
+            }, miniPollDelay());
+        })();
+
+        // ---- VPNs (both run on the mini) ----
+        const VPN_STATE_TEXT = { up: 'up', down: 'down', auth_pending: 'waiting for sign-in',
+                                 starting: 'starting…', unknown: 'unknown' };
+        function vpnActionsHtml(v, st, primary) {
+            const cls = primary ? 'vpn-btn primary' : 'vpn-btn';
+            if (v === 'cxro')
+                return st === 'down' ? `<button class="${cls}" onclick="vpnAction('cxro','restart', this)" title="opens a window on the mini for sudo launchctl kickstart">Restart</button>` : '';
+            if (st === 'down') return `<button class="${cls}" onclick="vpnAction('euvtech','connect', this)">Connect</button>`;
+            if (st === 'auth_pending') {
+                const url = ((miniInfo.vpns || {}).euvtech || {}).signin_url;
+                return url ? `<button class="vpn-btn primary" onclick="vpnSignIn()">Sign in</button>`
+                           : `<button class="${cls}" onclick="vpnAction('euvtech','connect', this)" title="no sign-in URL yet: open the VPN window">Open window</button>`;
+            }
+            return '';
+        }
+        function renderVpnStrip() {
+            const el = document.getElementById('vpn-strip');
+            if (!el) return;
+            const d = miniInfo;
+            if (!d || d.pending || !d.reachable) { el.innerHTML = ''; return; }
+            el.innerHTML = VPN_KEYS.map(v => {
+                const st = vpnState(v);
+                const dot = st === 'up' ? 'up' : st === 'down' ? 'down' : st === 'unknown' ? 'unknown' : 'pending';
+                const extra = (v === 'euvtech' && (st === 'up' || st === 'starting' || st === 'auth_pending'))
+                    ? `<button class="vpn-btn quiet" onclick="vpnAction('euvtech','disconnect', this)" title="send Ctrl-C to the VPN window">✕</button>` : '';
+                return `<span class="vpn-item" title="${VPN_LABEL[v]} VPN on the mini: ${VPN_STATE_TEXT[st] || st}">` +
+                       `<b>${VPN_LABEL[v]}</b><span class="vdot ${dot}"></span>${VPN_STATE_TEXT[st] || st}` +
+                       `${vpnActionsHtml(v, st, false)}${extra}</span>`;
+            }).join('');
+            refreshVpnToast();
+        }
+        // The newest URL is read at click time: an older one is no longer valid.
+        function vpnSignIn() {
+            const url = (((miniInfo || {}).vpns || {}).euvtech || {}).signin_url;
+            if (url && /^https:\/\//.test(url)) window.open(url, '_blank', 'noopener');
+        }
+        async function vpnAction(v, action, btn) {
+            if (action === 'disconnect' && !confirm('Disconnect euvtech (Ctrl-C in the VPN window)?')) return;
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch(`/api/vpn/${v}/${action}`, { method: 'POST' });
+                const r = await res.json().catch(() => ({}));
+                vpnFastUntil = Date.now() + 120000;
+                showVpnToast(null, r.ok ? (r.hint || 'done') : ('⚠️ ' + (r.error || ('failed: ' + res.status))));
+                setTimeout(pollMini, 1500);
+            } catch (e) {
+                showVpnToast(null, '⚠️ request failed: ' + e);
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+        // Non-blocking toast. With `need` (a project's needed VPNs) it lists the
+        // ones that are down with their actions, and refreshes as they change.
+        let vpnToastNeed = null, vpnToastTimer = null;
+        function showVpnToast(need, note, title) {
+            const el = document.getElementById('vpn-toast');
+            if (need) { vpnToastNeed = { need, title: title || '' }; }
+            el.dataset.note = note || '';
+            clearTimeout(vpnToastTimer);
+            vpnToastTimer = setTimeout(hideVpnToast, need ? 60000 : 12000);
+            refreshVpnToast(true);
+        }
+        function hideVpnToast() {
+            const el = document.getElementById('vpn-toast');
+            el.classList.remove('show'); vpnToastNeed = null; el.dataset.note = '';
+        }
+        function refreshVpnToast(force) {
+            const el = document.getElementById('vpn-toast');
+            if (!el || (!force && !el.classList.contains('show'))) return;
+            const note = el.dataset.note || '';
+            let body = '';
+            if (vpnToastNeed) {
+                const down = vpnToastNeed.need.filter(v => vpnState(v) !== 'up');
+                if (!down.length) {
+                    body = `🔐 <b>${escapeHtml(vpnToastNeed.title)}</b>: all needed VPNs are up.`;
+                    clearTimeout(vpnToastTimer); vpnToastTimer = setTimeout(hideVpnToast, 4000);
+                } else {
+                    body = `🔐 <b>${escapeHtml(vpnToastNeed.title)}</b> launched, but it needs a VPN that isn't up:` +
+                        down.map(v => `<div class="row"><b>${VPN_LABEL[v]}</b>` +
+                            `<span class="vdot ${vpnState(v) === 'down' ? 'down' : vpnState(v) === 'unknown' ? 'unknown' : 'pending'}"></span>` +
+                            `${VPN_STATE_TEXT[vpnState(v)] || vpnState(v)} ${vpnActionsHtml(v, vpnState(v), true)}</div>`).join('');
+                }
+            }
+            if (!body && !note) { el.classList.remove('show'); return; }
+            el.innerHTML = `<button class="x" onclick="hideVpnToast()" title="dismiss">✕</button>${body}` +
+                           (note ? `<div class="note">${escapeHtml(note)}</div>` : '');
+            el.classList.add('show');
+        }
 
         function truncatePath(path) {
             if (path.length > 35) return '...' + path.slice(-32);
@@ -2889,6 +3240,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!res.ok) {
                 const r = await res.json().catch(() => ({}));
                 alert('Launch failed: ' + (r.error || res.status));
+            } else {
+                const need = needsVpnOf(p);
+                if (need.some(v => vpnState(v) !== 'up')) showVpnToast(need, '', p.name);
             }
             if (homeOf(p) === 'mini' || host === 'mini') setTimeout(pollMini, 4000);
         }
@@ -2937,6 +3291,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-tmux-session').value = p.tmux_session || '';
             document.getElementById('project-setup').value = p.setup || '';
             document.getElementById('project-sync-extra').value = (p.sync_extra || []).join(', ');
+            const nv = needsVpnOf(p);
+            document.querySelectorAll('#project-form .needs-vpn').forEach(cb => cb.checked = nv.includes(cb.value));
             const other = editing ? otherHostOf(p) : null;
             document.getElementById('move-group').style.display = other ? '' : 'none';
             document.getElementById('move-panel').style.display = 'none';
@@ -3066,6 +3422,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             opt('setup', document.getElementById('project-setup').value.trim());
             const extra = document.getElementById('project-sync-extra').value.split(',').map(x => x.trim()).filter(Boolean);
             opt('sync_extra', extra.length ? extra : null);
+            const needVpn = [...document.querySelectorAll('#project-form .needs-vpn:checked')].map(cb => cb.value);
+            opt('needs_vpn', needVpn.length ? needVpn : null);
 
             if (index >= 0) {
                 projects[index] = project;
@@ -4651,6 +5009,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_response(json.dumps({"ok": False, "error": str(e)}),
                                     "application/json", status=400)
+
+        elif self.path in ("/api/vpn/euvtech/connect", "/api/vpn/euvtech/disconnect",
+                           "/api/vpn/cxro/restart"):
+            fn = {"/api/vpn/euvtech/connect": vpn_euvtech_connect,
+                  "/api/vpn/euvtech/disconnect": vpn_euvtech_disconnect,
+                  "/api/vpn/cxro/restart": vpn_cxro_restart}[self.path]
+            res = fn()
+            self._send_response(json.dumps(res), "application/json",
+                                status=200 if res.get("ok") else 409)
 
         elif self.path == "/api/move":
             data = json.loads(body or "{}")
