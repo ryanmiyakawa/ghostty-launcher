@@ -78,7 +78,7 @@ class WindowTitleTests(unittest.TestCase):
         p = {"name": "HP3", "home": "mini"}
         self.assertEqual(gd.window_title(p), "HP3")
         self.assertEqual(gd.window_title(p, "mini"), "HP3")
-        self.assertEqual(gd.window_title(p, "local"), "HP3 · Laptop")
+        self.assertEqual(gd.window_title(p, "local"), "HP3 · Local")
 
     def test_laptop_home(self):
         p = {"name": "Caravan", "home": "local"}

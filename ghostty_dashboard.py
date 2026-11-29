@@ -852,7 +852,7 @@ def window_title(p, host=None):
     """The locked Ghostty --title for project `p`'s window on `host`. The home
     host's window is titled with the bare project name (other code — Cockpit
     joins, host_window_titles — relies on that); the other host's window gets
-    "<name> · Laptop" / "<name> · Minerva"."""
+    "<name> · Local" / "<name> · Minerva"."""
     name = p.get("name") or ""
     if not name or _is_generic_remote(p):
         return name
@@ -869,6 +869,8 @@ def window_title_candidates(p, host=None):
     out = [window_title(p, host)]
     if host == "mini" and not _is_generic_remote(p) and p.get("name"):
         out.append(f"{p['name']} @mini")
+    if host == "local" and out[0] != p.get("name"):
+        out.append(f"{p['name']} \u00b7 Laptop")   # before "Laptop" became "Local"
     return [t for i, t in enumerate(out) if t and t not in out[:i]]
 
 
@@ -913,7 +915,8 @@ def claude_memory_key(path):
 # uncommitted changes). Requests only ever read the cache, never block on ssh.
 MINI_POLL_SECS = 15
 DIRTY_POLL_SECS = 60
-_mini_cache = {"reachable": None, "updated": 0, "sessions": {}, "dirty": {}, "vpns": None}
+_mini_cache = {"reachable": None, "updated": 0, "sessions": {}, "dirty": {}, "vpns": None,
+               "present": None}
 _mini_lock = threading.Lock()
 _mini_wake = threading.Event()
 _CLAUDE_CMD = re.compile(r"^(claude|\d+\.\d+\.\d+)$")
@@ -1034,6 +1037,17 @@ _DIRTY_SNIPPET = ('if [ -d {q} ] && git -C {q} rev-parse --is-inside-work-tree '
                   '"$(git -C {q} status --porcelain 2>/dev/null | wc -l | tr -d \' \')"; fi')
 
 
+def _presence_targets():
+    """[(project name, abs path)] whose copy may exist on either machine (the
+    launcher shows a card in each column where the directory exists)."""
+    out = []
+    for p in load_config():
+        if not isinstance(p, dict) or _is_generic_remote(p) or not p.get("name"):
+            continue
+        out.append((p["name"], project_path(p)))
+    return out
+
+
 def _poll_mini_once(check_dirty):
     script = ('tmux list-sessions -F "S\t#{session_name}\t#{session_attached}" 2>/dev/null; '
               'tmux list-panes -a -F "P\t#{session_name}\t#{pane_current_command}" 2>/dev/null; ')
@@ -1041,10 +1055,14 @@ def _poll_mini_once(check_dirty):
     mini_t = [(n, path) for n, other, path in targets if other == "mini"]
     for i, (n, path) in enumerate(mini_t):
         script += _DIRTY_SNIPPET.format(q=shlex.quote(path), n=i) + "; "
+    pres_t = _presence_targets()
+    for i, (n, path) in enumerate(pres_t):
+        script += f"[ -d {shlex.quote(path)} ] && echo HAS{i}; "
     script += _VPN_SNIPPET + "\necho OK"
     rc, out = _run_on("mini", script, timeout=25)
     reachable = rc == 0 and "OK" in out.splitlines()
     sessions, dirty = {}, {}
+    present = set()
     vpns = _parse_vpn_lines(out.splitlines()) if reachable else None
     if reachable:
         for line in out.splitlines():
@@ -1060,6 +1078,10 @@ def _poll_mini_once(check_dirty):
                 s["panes"] += 1
                 if _CLAUDE_CMD.match(parts[2].strip()):
                     s["claude"] = True
+            elif parts[0].startswith("HAS") and parts[0][3:].isdigit():
+                k = int(parts[0][3:])
+                if k < len(pres_t):
+                    present.add(pres_t[k][0])
             elif parts[0] == "DIRTY" and len(parts) >= 3:
                 try:
                     n = int(parts[2])
@@ -1080,6 +1102,8 @@ def _poll_mini_once(check_dirty):
         _mini_cache["updated"] = time.time()
         _mini_cache["sessions"] = sessions if reachable else {}
         _mini_cache["vpns"] = vpns
+        if reachable:
+            _mini_cache["present"] = sorted(present)
         if check_dirty:
             # Keep the laptop-side results even if the mini is unreachable.
             if not reachable:
@@ -1123,9 +1147,12 @@ def mini_sessions():
            "updated": c["updated"], "sessions": c["sessions"], "dirty": c["dirty"],
            "vpns": c.get("vpns") or {"cxro": {"state": "unknown"},
                                      "euvtech": {"state": "unknown"}},
-           "fast": _vpn_fast(), "projects": {}}
+           "fast": _vpn_fast(), "projects": {},
+           # Which projects have a directory on each machine (None = not yet known).
+           "present_mini": c.get("present"),
+           "present_local": [n for n, path in _presence_targets() if os.path.isdir(path)]}
     for p in load_config():
-        if not isinstance(p, dict) or "mini" not in project_hosts(p):
+        if not isinstance(p, dict) or "mini" not in project_hosts(p) or _is_generic_remote(p):
             continue
         sess = project_tmux_session(p)
         s = c["sessions"].get(sess)
@@ -1345,7 +1372,7 @@ def _rsync(src_host, dst_host, src, dst, timeout=900, args=()):
 
 
 # User-facing machine names (internal ids stay "local" / "mini").
-HOST_LABEL = {"local": "Laptop", "mini": "Minerva"}
+HOST_LABEL = {"local": "Local", "mini": "Minerva"}
 
 
 def _sync_extras(p):
@@ -1824,7 +1851,7 @@ def move_project(name, to, dry_run=True, skip_memory_sync=False):
             except OSError as e:
                 step("claude memory .gitignore", False, str(e))
             rc, out = _run([CLAUDE_SYNC], timeout=120)
-            step("sync.sh (Laptop)", rc == 0, out.strip()[-800:] or "synced")
+            step("sync.sh (Local)", rc == 0, out.strip()[-800:] or "synced")
             rc, out = _run_on("mini", "~/.claude/sync.sh", timeout=120)
             step("sync.sh (Minerva)", rc == 0, out.strip()[-800:] or "synced")
 
@@ -2641,13 +2668,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         body.drag-host-local .lcol[data-host="local"] .arow.empty,
         body.drag-host-mini .lcol[data-host="mini"] .arow.empty { display: flex; }
         #cards .cards { flex: 1; min-width: 0; display: grid; gap: 0.5rem;
-                        grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); min-height: 40px;
+                        grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); min-height: 40px;
                         border-radius: 12px; }
         .arow.empty .cards { border: 2px dashed rgba(255,255,255,0.14); }
-        #cards .card { min-height: 96px; padding: 0.55rem 0.4rem 0.5rem; border-radius: 12px; border-width: 1.5px; }
+        #cards .card { min-height: 124px; padding: 0.8rem 0.5rem 0.6rem; border-radius: 12px; border-width: 1.5px; }
         #cards .card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
-        #cards .card-icon { font-size: 1.75rem; margin-bottom: 0.3rem; line-height: 1.1; }
-        #cards .card-name { font-size: 0.8rem; font-weight: 650; line-height: 1.2; margin: 0;
+        #cards .card-icon { font-size: 2.3rem; margin-bottom: 0.4rem; line-height: 1.1; }
+        #cards .card-name { font-size: 0.92rem; font-weight: 650; line-height: 1.2; margin: 0;
                             display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
                             overflow: hidden; word-break: break-word; }
         #cards .project-card { padding-bottom: 0.5rem; }
@@ -2658,6 +2685,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .card-mark { position: absolute; top: 4px; right: 6px; font-size: 0.58rem; font-weight: 700;
                      letter-spacing: 0.06em; padding: 1px 5px; border-radius: 999px; opacity: 0.85;
                      background: rgba(12,14,22,0.6); color: #cbd5e1; border: 1px solid rgba(203,213,225,0.25); }
+        .card-mark.home { opacity: 0.6; font-size: 0.55rem; }
         .card-mark.other { letter-spacing: 0; padding: 0 4px; font-size: 0.62rem; opacity: 0.55; }
         .card-hover { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 3px;
                       justify-content: center; padding: 4px 3px 4px; border-radius: 0 0 10px 10px;
@@ -3415,8 +3443,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <div class="form-group">
                         <label>Home</label>
                         <select id="project-home">
-                            <option value="local">💻 Laptop</option>
-                            <option value="mini">🦉 Minerva</option>
+                            <option value="local">💻 Local</option>
+                            <option value="mini">🔮 Minerva</option>
                         </select>
                     </div>
                 </div>
@@ -3514,8 +3542,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <h2 id="sync-title">⇄ Sync</h2>
             <div class="sync-sub" id="sync-sub"></div>
             <div class="seg sync-dir" id="sync-dir">
-                <button type="button" data-d="to_mini" onclick="setSyncDir('to_mini')">💻 Laptop → Minerva</button>
-                <button type="button" data-d="to_local" onclick="setSyncDir('to_local')">Minerva → Laptop 💻</button>
+                <button type="button" data-d="to_mini" onclick="setSyncDir('to_mini')">💻 Local → 🔮 Minerva</button>
+                <button type="button" data-d="to_local" onclick="setSyncDir('to_local')">🔮 Minerva → 💻 Local</button>
             </div>
             <label class="sync-opt" id="sync-unc-wrap">
                 <input type="checkbox" id="sync-unc" style="width:auto;" onchange="syncParamsChanged()"> Include uncommitted changes
@@ -3550,13 +3578,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         // ---- Launcher: areas, homes (laptop / mini), live mini sessions ----
         const AREAS = [['hooktheory','Hooktheory'], ['euvt','EUVT'], ['cxro','CXRO'],
                        ['personal','Personal'], ['system','System']];
-        const HOST_NAME = { local: 'Laptop', mini: 'Minerva' };
+        const HOST_NAME = { local: 'Local', mini: 'Minerva' };
+        const HOST_ICON = { local: '💻', mini: '🔮' };
         function locBadgeHtml(home) {
             return home === 'mini'
-                ? `<span class="loc-badge minerva" title="lives on Minerva (the Mac mini)"><span class="em">🦉</span>MINERVA</span>`
-                : `<span class="loc-badge laptop" title="lives on the Laptop"><span class="em">💻</span>LAPTOP</span>`;
+                ? `<span class="loc-badge minerva" title="lives on Minerva (the Mac mini)"><span class="em">🔮</span>MINERVA</span>`
+                : `<span class="loc-badge laptop" title="lives on this computer"><span class="em">💻</span>LOCAL</span>`;
         }
         let miniInfo = null;
+        let lastPresenceKey = '';
         const VPN_KEYS = ['cxro', 'euvtech'];
         const VPN_LABEL = { cxro: 'CXRO', euvtech: 'euvtech' };
         function needsVpnOf(p) { return (Array.isArray(p.needs_vpn) ? p.needs_vpn : []).filter(v => VPN_KEYS.includes(v)); }
@@ -3580,36 +3610,52 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         function areaOf(p) { return AREAS.some(a => a[0] === p.area) ? p.area : 'personal'; }
         // Launcher column a project lives in: Minerva for mini-home projects,
-        // the Laptop for everything else (incl. generic ssh remotes).
+        // Local for everything else (incl. generic ssh remotes).
         function colOf(p) { return homeOf(p) === 'mini' ? 'mini' : 'local'; }
+        // Columns a project gets a card in: its home, plus the other machine
+        // when its hosts allow it and the directory exists there. A card
+        // launches on its own column's machine.
+        function colsOf(p) {
+            const home = colOf(p), other = otherHostOf(p);
+            if (!other) return [home];
+            const key = other === 'mini' ? 'present_mini' : 'present_local';
+            const pres = miniInfo && miniInfo[key];
+            const there = Array.isArray(pres) && pres.includes(p.name);
+            return there ? ['local', 'mini'] : [home];
+        }
+        function presenceKey() {
+            return (projects || []).map(p => p.name + ':' + colsOf(p).join('+')).join('|');
+        }
 
-        function projectCardHtml(p, i) {
+        function projectCardHtml(p, i, col) {
             const home = homeOf(p);
             const other = otherHostOf(p);
-            const live = home === 'mini'
+            const isHome = col === colOf(p);
+            const both = colsOf(p).length > 1;
+            const live = col === 'mini'
                 ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking Minerva…"></span>` : '';
             const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none" onclick="event.stopPropagation(); openSyncFromWarn(${i})">⚠️</span>` : '';
             const vpn = needsVpnOf(p).length
                 ? `<span class="card-vpn" data-vpn="${escapeHtml(p.name)}" title="needs VPN: ${needsVpnOf(p).map(v => VPN_LABEL[v]).join(', ')}">🔐</span>` : '';
-            // Small corner mark: "ssh" for generic remotes; for two-host
-            // projects a faint glyph of the OTHER host it can also run on.
+            // Corner mark: "ssh" for generic remotes; a small "home" tag on the
+            // home copy of a project that has cards in both columns.
             const mark = home === 'remote'
                 ? `<span class="card-mark" title="ssh ${escapeHtml(p.ssh)}">ssh</span>`
-                : other ? `<span class="card-mark other" title="can also run on ${HOST_NAME[other]}">${other === 'mini' ? '🦉' : '💻'}</span>` : '';
+                : (both && isHome) ? `<span class="card-mark home" title="home: ${HOST_NAME[home]} (where it normally runs; Move changes it)">home</span>` : '';
             // Buttons inside the draggable card: suspend the card's drag while
             // pressed so a click never turns into a reorder.
             const noDrag = `draggable="false" onpointerdown="this.closest('.card').draggable=false" onpointerup="this.closest('.card').draggable=true" onpointerleave="this.closest('.card').draggable=true"`;
             const hover = `<div class="card-hover">` +
-                (other ? `<button ${noDrag} onclick="event.stopPropagation(); launch(${i}, '${other}', event)" title="focus or open its ${HOST_NAME[other]} window (⌥-click: always a new window)">${other === 'mini' ? '🦉' : '💻'} ${HOST_NAME[other]}</button>` +
-                         `<button ${noDrag} onclick="event.stopPropagation(); openSyncModal(${i})" title="sync the Laptop and Minerva copies (home stays ${HOST_NAME[home]})">⇄</button>` : '') +
+                (other && !both ? `<button ${noDrag} onclick="event.stopPropagation(); launch(${i}, '${other}', event)" title="focus or open its ${HOST_NAME[other]} window (⌥-click: always a new window)">${HOST_ICON[other]} ${HOST_NAME[other]}</button>` : '') +
+                (other ? `<button ${noDrag} onclick="event.stopPropagation(); openSyncModal(${i})" title="sync the Local and Minerva copies (home stays ${HOST_NAME[home]})">⇄</button>` : '') +
                 `<button ${noDrag} onclick="event.stopPropagation(); openEditModal(${i})" title="edit">✎</button>` +
                 `<button ${noDrag} onclick="event.stopPropagation(); openInfo(${i})" title="project info &amp; history">ℹ</button>` +
                 `</div>`;
-            const where = home === 'remote' ? 'ssh ' + p.ssh : (HOST_NAME[home] || '');
+            const where = home === 'remote' ? 'ssh ' + p.ssh : (HOST_NAME[col] || '');
             const path = home === 'remote' ? `${p.ssh}:${p.directory || '~'}` : (p.directory || '');
             const tip = `${p.name}\n${path}\n\nClick: focus its ${where} window, or open one · ⌥-click: new window · drag to reorder`;
             return `
-                <div class="card project-card" draggable="true" data-index="${i}" data-area="${areaOf(p)}" data-host="${colOf(p)}" title="${escapeHtml(tip)}" style="background: ${escapeHtml(p.background)}; color: ${escapeHtml(p.foreground || '#ffffff')}" onclick="launch(${i}, null, event)">
+                <div class="card project-card" draggable="true" data-index="${i}" data-area="${areaOf(p)}" data-host="${col}" data-home="${isHome ? 1 : 0}" title="${escapeHtml(tip)}" style="background: ${escapeHtml(p.background)}; color: ${escapeHtml(p.foreground || '#ffffff')}" onclick="launch(${i}, ${home === 'remote' ? 'null' : `'${col}'`}, event)">
                     <div class="card-status">${live}${warn}${vpn}</div>
                     ${mark}
                     <div class="card-icon">${escapeHtml(p.icon || '📁')}</div>
@@ -3619,18 +3665,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function launcherColumnHtml(host) {
-            const items = (projects || []).map((p, i) => [p, i]).filter(([p]) => colOf(p) === host);
+            const items = (projects || []).map((p, i) => [p, i]).filter(([p]) => colsOf(p).includes(host));
             const rows = AREAS.map(([key, label]) => {
                 const inArea = items.filter(([p]) => areaOf(p) === key);
                 return `
                     <div class="arow${inArea.length ? '' : ' empty'}" data-area="${key}">
                         <div class="arow-label">${label}<span class="n">${inArea.length || ''}</span></div>
-                        <div class="cards" data-area="${key}" data-host="${host}">${inArea.map(([p, i]) => projectCardHtml(p, i)).join('')}</div>
+                        <div class="cards" data-area="${key}" data-host="${host}">${inArea.map(([p, i]) => projectCardHtml(p, i, host)).join('')}</div>
                     </div>`;
             }).join('');
             const head = host === 'mini'
                 ? `<div class="lcol-head">
-                        <span class="lcol-title">🦉 Minerva</span><span class="n">${items.length}</span>
+                        <span class="lcol-title">🔮 Minerva</span><span class="n">${items.length}</span>
                         <span class="spacer"></span>
                         <button class="lcol-add" onclick="openAddModal('mini')" title="add a project that lives on Minerva">＋ Add</button>
                         <div class="lcol-portal">
@@ -3639,7 +3685,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         </div>
                    </div>`
                 : `<div class="lcol-head">
-                        <span class="lcol-title">💻 Laptop</span><span class="n">${items.length}</span>
+                        <span class="lcol-title">💻 Local</span><span class="n">${items.length}</span>
                         <span class="spacer"></span>
                         <button class="lcol-add" onclick="openAddModal('local')" title="add a project">＋ Add</button>
                    </div>`;
@@ -3665,7 +3711,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after, .drop-zone, .drop-move')
                 .forEach(el => el.classList.remove('drop-before', 'drop-after', 'drop-zone', 'drop-move'));
             const finish = async () => { renderCards(); await saveProjects(); };
-            const dragCol = () => dragFrom === null ? null : colOf(projects[dragFrom]);
+            let dragColumn = null;
+            const dragCol = () => dragFrom === null ? null : dragColumn;
             const endDrag = () => {
                 document.body.classList.remove('proj-dragging', 'drag-host-local', 'drag-host-mini');
                 clearMarks();
@@ -3674,8 +3721,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             container.querySelectorAll('.project-card').forEach(card => {
                 card.addEventListener('dragstart', e => {
                     dragFrom = parseInt(card.dataset.index);
+                    dragColumn = card.dataset.host;
                     card.classList.add('dragging');
-                    document.body.classList.add('proj-dragging', 'drag-host-' + colOf(projects[dragFrom]));
+                    document.body.classList.add('proj-dragging', 'drag-host-' + dragColumn);
                     e.dataTransfer.effectAllowed = 'move';
                     e.dataTransfer.setData('text/plain', String(dragFrom));
                 });
@@ -3751,7 +3799,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     if (!col.classList.contains('drop-move')) {
                         clearMarks();
                         const p = projects[dragFrom];
-                        col.dataset.moveHint = otherHostOf(p) === col.dataset.host
+                        col.dataset.moveHint = colOf(p) === col.dataset.host
+                            ? `${p.name} already lives on ${HOST_NAME[col.dataset.host]}`
+                            : otherHostOf(p) === col.dataset.host
                             ? `drop to move ${p.name} to ${HOST_NAME[col.dataset.host]}… (opens the Move check)`
                             : `${p.name} can't live on ${HOST_NAME[col.dataset.host]}`;
                         col.classList.add('drop-move');
@@ -3765,6 +3815,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     e.preventDefault();
                     const from = dragFrom;
                     endDrag();
+                    if (colOf(projects[from]) === col.dataset.host) return;
                     openMoveFlow(from, col.dataset.host);
                 });
             });
@@ -3838,6 +3889,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         async function pollMini() {
             try { miniInfo = await (await fetch('/api/mini/sessions')).json(); }
             catch (e) { miniInfo = { reachable: false }; }
+            if (presenceKey() !== lastPresenceKey) { lastPresenceKey = presenceKey(); renderCards(); }
             applyMiniInfo();
         }
         // 15 s normally; ~4 s while euvtech waits for sign-in (or right after
@@ -3876,7 +3928,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!el) return;
             const d = miniInfo;
             if (!d || d.pending || !d.reachable) { el.innerHTML = ''; return; }
-            el.innerHTML = '<span class="vpn-pre" title="these VPNs run on Minerva, not the Laptop">VPNs:</span>' + VPN_KEYS.map(v => {
+            el.innerHTML = '<span class="vpn-pre" title="these VPNs run on Minerva, not this computer">VPNs:</span>' + VPN_KEYS.map(v => {
                 const st = vpnState(v);
                 const dot = st === 'up' ? 'up' : st === 'down' ? 'down' : st === 'unknown' ? 'unknown' : 'pending';
                 const extra = (v === 'euvtech' && (st === 'up' || st === 'starting' || st === 'auth_pending'))
@@ -3987,7 +4039,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!res.ok || !r.ok) {
                 alert('Launch failed: ' + (r.error || r.focus_error || res.status));
             } else {
-                const card = document.querySelector(`#cards .project-card[data-index="${index}"]`);
+                const card = document.querySelector(`#cards .project-card[data-index="${index}"][data-host="${host || colOf(p)}"]`);
                 if (card) { card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash'); }
                 if (r.focus_error)
                     showVpnToast(null, `${p.name}: its window is open but couldn't be focused ` +
@@ -4163,7 +4215,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!syncState) return;
             const go = document.getElementById('sync-go');
             go.disabled = syncState.checkedKey !== syncKey();
-            const [src, dst] = syncState.dir === 'to_mini' ? ['Laptop', 'Minerva'] : ['Minerva', 'Laptop'];
+            const [src, dst] = syncState.dir === 'to_mini' ? ['Local', 'Minerva'] : ['Minerva', 'Local'];
             go.textContent = `Sync ${src} → ${dst}`;
             const unc = document.getElementById('sync-unc').checked;
             document.getElementById('sync-note').textContent = unc
@@ -4177,7 +4229,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const key = syncKey();
             if (!dry && syncState.checkedKey !== key) return;
             const unc = document.getElementById('sync-unc').checked;
-            const [src, dst] = syncState.dir === 'to_mini' ? ['Laptop', 'Minerva'] : ['Minerva', 'Laptop'];
+            const [src, dst] = syncState.dir === 'to_mini' ? ['Local', 'Minerva'] : ['Minerva', 'Local'];
             if (!dry && !confirm(`Sync "${syncState.name}" ${src} → ${dst}` + (unc ? ' including uncommitted changes' : '') + '?')) return;
             const btns = ['sync-check', 'sync-go'].map(id => document.getElementById(id));
             btns.forEach(b => b.disabled = true);
