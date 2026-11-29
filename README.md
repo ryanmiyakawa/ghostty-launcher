@@ -74,6 +74,19 @@ re-read (the transcript lives on the VPS; hint staleness is one hook event).
 
 ### Setup
 
+The cockpit's **CODEX WEEK** fuel gauge shows the percentage of your weekly
+Codex allowance remaining, with its reset time underneath. Hover for the used
+percentage and full reset date. This is a subscription usage allowance, not a
+fixed number of tokens. It uses the documented
+[`account/rateLimits/read`](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+method through a short-lived `codex app-server` and your existing Codex login.
+No model turn is started and the dashboard never reads or returns credentials.
+Install/sign in to the Codex CLI first; `CODEX_BIN` can override its location
+(Homebrew, local-bin, and nvm installations are discovered automatically).
+The browser checks every minute and the server caches for two minutes. Failed
+refreshes show the last known value marked **cached**, until that week's reset;
+without a weekly quota, the Codex gauge hides. Claude's gauges refresh separately.
+
 - **This Mac:** `./install-mac.sh` (symlinks + collector launchd service), and make
   sure `deploy/hooks.json`'s `hooks` block is in `~/.claude/settings.json`.
 - **A VPS:** clone this repo there, run `./install-remote.sh <label>`, merge the

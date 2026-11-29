@@ -112,21 +112,32 @@ if [ ! -f "$ASSETS_DIR/icon-512.png" ]; then
   exit 1
 fi
 
+# Prefer the 1024 squircle master when present (crisper retina/@2x slots);
+# fall back to the 512 for older asset sets.
+MASTER="$ASSETS_DIR/icon-1024.png"
+[ -f "$MASTER" ] || MASTER="$ASSETS_DIR/icon-512.png"
+
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
-# Required iconset members, downscaled from the 512 master with sips.
-sips -z 16 16     "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_16x16.png"       >/dev/null
-sips -z 32 32     "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_16x16@2x.png"    >/dev/null
-sips -z 32 32     "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_32x32.png"       >/dev/null
-sips -z 64 64     "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_32x32@2x.png"    >/dev/null
-sips -z 128 128   "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_128x128.png"     >/dev/null
-sips -z 256 256   "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_128x128@2x.png"  >/dev/null
-sips -z 256 256   "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_256x256.png"     >/dev/null
-sips -z 512 512   "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_256x256@2x.png"  >/dev/null
-sips -z 512 512   "$ASSETS_DIR/icon-512.png" --out "$ICONSET/icon_512x512.png"     >/dev/null
-cp "$ASSETS_DIR/icon-512.png"                 "$ICONSET/icon_512x512@2x.png"
+# Required iconset members, downscaled from the rounded master with sips.
+sips -z 16 16     "$MASTER" --out "$ICONSET/icon_16x16.png"       >/dev/null
+sips -z 32 32     "$MASTER" --out "$ICONSET/icon_16x16@2x.png"    >/dev/null
+sips -z 32 32     "$MASTER" --out "$ICONSET/icon_32x32.png"       >/dev/null
+sips -z 64 64     "$MASTER" --out "$ICONSET/icon_32x32@2x.png"    >/dev/null
+sips -z 128 128   "$MASTER" --out "$ICONSET/icon_128x128.png"     >/dev/null
+sips -z 256 256   "$MASTER" --out "$ICONSET/icon_128x128@2x.png"  >/dev/null
+sips -z 256 256   "$MASTER" --out "$ICONSET/icon_256x256.png"     >/dev/null
+sips -z 512 512   "$MASTER" --out "$ICONSET/icon_256x256@2x.png"  >/dev/null
+sips -z 512 512   "$MASTER" --out "$ICONSET/icon_512x512.png"     >/dev/null
+sips -z 1024 1024 "$MASTER" --out "$ICONSET/icon_512x512@2x.png"  >/dev/null
 iconutil -c icns "$ICONSET" -o "$RESOURCES/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET")"
+
+# Bump CFBundleVersion to a fresh timestamp so LaunchServices/IconServices see a
+# NEW bundle version and drop their cached icon — otherwise a rebuilt .icns at
+# the same version keeps serving the stale (old) dock/Finder icon.
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d%H%M%S)" \
+  "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
 
 # Nudge Finder/LaunchServices to pick up the new bundle + icon.
 touch "$APP_DIR"

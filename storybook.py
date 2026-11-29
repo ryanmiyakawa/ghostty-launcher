@@ -12,6 +12,7 @@ Consumed by ghostty_dashboard.py via:
   - GET /api/storybook?project=  -> commit_timeline(name, skip=n)
 """
 
+import hashlib
 import json
 import os
 import re
@@ -112,6 +113,9 @@ def discover_repos():
             "background": entry.get("background") or "#16213e",
             "foreground": entry.get("foreground") or "#ffffff",
             "root": root,
+            # The launcher entry's own directory (may be a subdir of `root`);
+            # used to locate a project-local PROJECT_STATE.md for the briefing.
+            "directory": path,
         })
     return repos
 
@@ -500,14 +504,15 @@ def _build_summary_prompt(subject, body, stat, patch, truncated):
     return "\n".join(parts)
 
 
-def _call_anthropic(key, system, prompt):
+def _call_anthropic(key, system, prompt, max_tokens=SUMMARY_MAX_TOKENS,
+                    model=SUMMARY_MODEL):
     """POST to the Messages API and return the text. Raises on failure.
 
     The key travels only in the request header — never logged or returned.
     """
     body = json.dumps({
-        "model": SUMMARY_MODEL,
-        "max_tokens": SUMMARY_MAX_TOKENS,
+        "model": model,
+        "max_tokens": max_tokens,
         "system": system,
         "messages": [{"role": "user", "content": prompt}],
     }).encode("utf-8")
@@ -582,6 +587,335 @@ def commit_summary(project_name, sha):
 
     _write_cache(full_sha, SUMMARY_MODEL, text)
     return {"sha": full_sha, "summary": text, "cached": False}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — holistic project briefing ("where we are") with a me-vs-others
+# split for multi-contributor repos. Unlike a per-commit summary (immutable by
+# SHA), a briefing describes the *current* state, so it is cached keyed on the
+# repo HEAD plus a hash of the PROJECT_STATE.md content — landing a commit or
+# editing PROJECT_STATE.md naturally invalidates the cache and regenerates.
+# ---------------------------------------------------------------------------
+
+BRIEFING_MAX_TOKENS = 1000
+BRIEFING_CACHE_SUBDIR = "briefings"
+_BRIEFING_COMMIT_WINDOW = 40     # commits fed to the me/others split
+_MAX_STATE_BYTES = 8000          # PROJECT_STATE.md chars fed to the model
+
+
+def _git_identity(root):
+    """(name, email) for 'me' in this repo — repo config first, then global
+    (git config with -C resolves repo→global automatically). '' on failure."""
+    name = email = ""
+    r = _run_git(["-C", root, "config", "user.email"])
+    if r is not None and r.returncode == 0:
+        email = r.stdout.strip()
+    r = _run_git(["-C", root, "config", "user.name"])
+    if r is not None and r.returncode == 0:
+        name = r.stdout.strip()
+    return name, email
+
+
+def _read_project_state(directory, root):
+    """Return (text, path) for the nearest PROJECT_STATE.md, or ('', '').
+
+    Searches the launcher directory, then walks up to (and including) the git
+    root — the HT layout keeps a PROJECT_STATE.md per subproject as well as at
+    the top level, so the closest one to the working dir wins. Content is capped
+    so a long state file can't blow up the prompt.
+    """
+    start = os.path.expanduser(directory or root or "")
+    root = os.path.expanduser(root or "")
+    seen = set()
+    cur = start
+    for _ in range(8):  # bounded walk-up
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        path = os.path.join(cur, "PROJECT_STATE.md")
+        try:
+            with open(path, "r", errors="replace") as f:
+                text = f.read(_MAX_STATE_BYTES * 4)
+            if text.strip():
+                return text[:_MAX_STATE_BYTES], path
+        except OSError:
+            pass
+        if root and cur == root:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return "", ""
+
+
+def _recent_commits_for_briefing(root, window):
+    """Lightweight recent-commit list (no numstat) for the briefing prompt."""
+    fmt = _FS.join(["%h", "%an", "%ae", "%at", "%s"])
+    res = _run_git(["-C", root, "log", "--no-merges",
+                    f"--max-count={window}", f"--format={fmt}"])
+    commits = []
+    if res is None or res.returncode != 0:
+        return commits
+    for line in res.stdout.split("\n"):
+        line = line.strip("\n")
+        if not line:
+            continue
+        parts = line.split(_FS)
+        if len(parts) < 5:
+            continue
+        try:
+            epoch = int(parts[3])
+        except (ValueError, TypeError):
+            epoch = None
+        commits.append({
+            "short_sha": parts[0],
+            "author_name": parts[1],
+            "author_email": parts[2],
+            "epoch": epoch,
+            "relative": _relative(epoch),
+            "subject": parts[4],
+        })
+    return commits
+
+
+def _briefing_cache_key(project_name, head, state_text):
+    h = hashlib.sha256()
+    for part in (project_name or "", head or "", state_text or ""):
+        h.update(part.encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _briefing_cache_path(key):
+    return os.path.join(CACHE_DIR, BRIEFING_CACHE_SUBDIR, key[:2], key + ".json")
+
+
+def _read_briefing_cache(key):
+    try:
+        with open(_briefing_cache_path(key), "r") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("summary"):
+            return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return None
+
+
+def _write_briefing_cache(key, record):
+    try:
+        path = _briefing_cache_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+_BRIEFING_SYSTEM = (
+    "You are a precise software-project briefer. Given a project's "
+    "PROJECT_STATE.md (if present) and its recent git commit history, produce a "
+    "short, grounded briefing that helps a developer re-orient on where the "
+    "project stands right now and what has been happening lately. Stay strictly "
+    "grounded in the evidence provided — do NOT invent features, files, or "
+    "motivations that are not present. Be concise and concrete. When asked for "
+    "JSON, output only the JSON object with no code fences and no prose around "
+    "it."
+)
+
+
+def _fmt_commit_lines(commits, cap=40):
+    return "\n".join(
+        f"- {c['short_sha']} ({c['relative']}) {c['subject']}"
+        for c in commits[:cap]
+    ) or "(none)"
+
+
+def _build_briefing_prompt(project_name, state_text, mine, others,
+                           is_multi, me_label):
+    parts = [f"Project: {project_name}\n"]
+    if state_text:
+        parts.append("=== PROJECT_STATE.md ===\n" + state_text)
+    else:
+        parts.append("=== PROJECT_STATE.md ===\n(none found)")
+    if is_multi:
+        parts.append(
+            f"\n=== Your recent commits ({me_label or 'you'}) ===\n"
+            + _fmt_commit_lines(mine))
+        parts.append(
+            "\n=== Other contributors' recent commits ===\n"
+            + "\n".join(
+                f"- {c['short_sha']} ({c['relative']}) [{c['author_name']}] "
+                f"{c['subject']}" for c in others[:40]) or "(none)")
+    else:
+        parts.append("\n=== Recent commits ===\n"
+                     + _fmt_commit_lines(mine + others))
+    if is_multi:
+        parts.append(
+            "\n=== Your task ===\n"
+            "Respond ONLY with a JSON object of this exact shape:\n"
+            '{\n'
+            '  "where_we_are": "2-4 sentence markdown summary of the current '
+            'state and direction of the project",\n'
+            '  "your_work": "markdown, 2-4 short bullets on what YOU have been '
+            'doing recently, grounded in your commits (or null if you have no '
+            'recent commits)",\n'
+            '  "others_work": "markdown, 2-4 short bullets on what OTHER '
+            'contributors have been doing recently, naming who where useful (or '
+            'null if there are none)"\n'
+            '}\n'
+            "Use markdown bullets (- ) inside the your_work / others_work "
+            "strings. Do not restate commit subjects verbatim — interpret them.")
+    else:
+        parts.append(
+            "\n=== Your task ===\n"
+            "Respond ONLY with a JSON object of this exact shape:\n"
+            '{\n'
+            '  "where_we_are": "3-5 sentence markdown summary of where the '
+            'project stands and what has been happening lately",\n'
+            '  "your_work": null,\n'
+            '  "others_work": null\n'
+            '}\n'
+            "This is a single-contributor project, so your_work and others_work "
+            "must both be null.")
+    return "\n".join(parts)
+
+
+def _parse_briefing_json(text):
+    """Best-effort extraction of the briefing JSON object. Returns a dict with
+    where_we_are / your_work / others_work (missing keys -> None)."""
+    raw = (text or "").strip()
+    # Strip a ```json ... ``` fence if the model added one anyway.
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw).strip()
+    obj = None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError):
+        # Fall back to the outermost {...} span.
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(raw[start:end + 1])
+            except (ValueError, TypeError):
+                obj = None
+    if not isinstance(obj, dict):
+        return {"where_we_are": raw or None, "your_work": None,
+                "others_work": None}
+
+    def _clean(v):
+        if not isinstance(v, str):
+            return None
+        v = v.strip()
+        return v or None
+    return {
+        "where_we_are": _clean(obj.get("where_we_are")),
+        "your_work": _clean(obj.get("your_work")),
+        "others_work": _clean(obj.get("others_work")),
+    }
+
+
+def project_briefing(project_name, refresh=False):
+    """Return a holistic 'where we are' briefing for a project.
+
+    Shape on success:
+      {project, head, is_multi, me, contributors, commit_count, has_state,
+       summary, your_work, others_work, cached}
+    On failure: the same meta fields plus {summary: None, error: <reason>}.
+    Never raises; no key material ever appears in the result.
+    """
+    repo = _resolve_project(project_name)
+    if repo is None:
+        return {"project": project_name, "summary": None,
+                "error": "unknown-project"}
+    root = repo["root"]
+
+    head_res = _run_git(["-C", root, "rev-parse", "HEAD"])
+    head = (head_res.stdout.strip()
+            if head_res is not None and head_res.returncode == 0 else "")
+
+    commits = _recent_commits_for_briefing(root, _BRIEFING_COMMIT_WINDOW)
+    me_name, me_email = _git_identity(root)
+    state_text, state_path = _read_project_state(repo.get("directory", ""), root)
+
+    def is_me(c):
+        if me_email and c["author_email"] and \
+                c["author_email"].lower() == me_email.lower():
+            return True
+        if me_name and c["author_name"] and \
+                c["author_name"].lower() == me_name.lower():
+            return True
+        return False
+
+    authors = {}
+    for c in commits:
+        akey = (c["author_email"] or c["author_name"] or "").lower()
+        if akey:
+            authors.setdefault(akey, c["author_name"] or c["author_email"])
+    is_multi = len(authors) > 1
+    mine = [c for c in commits if is_me(c)]
+    others = [c for c in commits if not is_me(c)]
+
+    meta = {
+        "project": project_name,
+        "head": head,
+        "is_multi": is_multi,
+        "me": me_name or me_email,
+        "contributors": sorted(set(authors.values())),
+        "commit_count": len(commits),
+        "has_state": bool(state_text),
+        "state_path": state_path,
+    }
+
+    if not commits and not state_text:
+        return {**meta, "summary": None, "error": "no-history"}
+
+    key = _briefing_cache_key(project_name, head, state_text)
+    if not refresh:
+        cached = _read_briefing_cache(key)
+        if cached:
+            return {**meta, "summary": cached.get("summary"),
+                    "your_work": cached.get("your_work"),
+                    "others_work": cached.get("others_work"),
+                    "generated_at_epoch": cached.get("generated_at_epoch"),
+                    "cached": True}
+
+    api_key = _read_api_key()
+    if not api_key:
+        return {**meta, "summary": None, "error": "no-api-key"}
+
+    prompt = _build_briefing_prompt(
+        project_name, state_text, mine, others, is_multi, me_name or me_email)
+    try:
+        text = _call_anthropic(api_key, _BRIEFING_SYSTEM, prompt,
+                               max_tokens=BRIEFING_MAX_TOKENS)
+    except urllib.error.HTTPError as e:
+        return {**meta, "summary": None, "error": f"api-http-{e.code}"}
+    except urllib.error.URLError:
+        return {**meta, "summary": None, "error": "api-network"}
+    except Exception:
+        return {**meta, "summary": None, "error": "api-error"}
+    finally:
+        del api_key
+
+    parsed = _parse_briefing_json(text)
+    if not parsed.get("where_we_are"):
+        return {**meta, "summary": None, "error": "empty-summary"}
+
+    record = {
+        "summary": parsed["where_we_are"],
+        # Only keep the split for genuinely multi-contributor repos.
+        "your_work": parsed["your_work"] if is_multi else None,
+        "others_work": parsed["others_work"] if is_multi else None,
+        "model": SUMMARY_MODEL,
+        "generated_at_epoch": int(time.time()),
+    }
+    _write_briefing_cache(key, record)
+    return {**meta, **record, "cached": False}
 
 
 if __name__ == "__main__":

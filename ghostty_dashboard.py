@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -21,9 +22,17 @@ from urllib.parse import parse_qs, quote, urlparse
 # Git-history "storybook" (Phase 1: raw commit timelines, no AI). Kept in its
 # own module so this file stays manageable; see storybook.py.
 import storybook
+import codex_usage
 
 CONFIG_PATH = os.path.expanduser("~/.claude/ghostty_dashboard_config.json")
 PORT = 8457
+
+# Bump this whenever the icon ART changes. It's appended as ?v=<n> to every icon
+# URL (manifest + HTML). Chrome only re-downloads a PWA icon when its URL
+# changes — swapping the bytes at the same URL is invisible to it — so a version
+# bump is what actually pushes a new icon to an already-installed PWA. Injected
+# into both HTML templates via the __ICON_V__ placeholder.
+ICON_VERSION = "2"
 
 # Static assets (PWA icons) live next to this script in the repo. realpath()
 # resolves the ~/.claude symlink back to the checkout so the icons are found
@@ -43,11 +52,12 @@ WEB_MANIFEST = {
     "background_color": "#06040c",
     "theme_color": "#00e1ff",
     "icons": [
-        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png",
-         "purpose": "any"},
-        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png",
-         "purpose": "any"},
-        {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+        {"src": f"/icon-192.png?v={ICON_VERSION}", "sizes": "192x192",
+         "type": "image/png", "purpose": "any"},
+        {"src": f"/icon-512.png?v={ICON_VERSION}", "sizes": "512x512",
+         "type": "image/png", "purpose": "any"},
+        {"src": f"/apple-touch-icon.png?v={ICON_VERSION}", "sizes": "180x180",
+         "type": "image/png"},
     ],
 }
 
@@ -660,11 +670,19 @@ def save_config(projects):
         json.dump(projects, f, indent=2)
 
 
-def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None):
-    directory = os.path.expanduser(directory)
-    ghostty_bin = "/Applications/Ghostty.app/Contents/MacOS/ghostty"
+def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None, command=None):
+    # Only expand ~ locally. For ssh entries `directory` is a remote path, so
+    # leave ~ intact and let the remote shell expand it against its own $HOME.
+    if not ssh:
+        directory = os.path.expanduser(directory)
+    # Launch via LaunchServices (`open -n`) instead of exec'ing the bundle's
+    # inner binary: a directly-exec'd ghostty inherits its TCC "responsible
+    # process" from this launchd-run dashboard, so macOS silently denies it
+    # Documents/Desktop access (EPERM, no permission prompt). An instance
+    # launched by `open` is its own responsible process and gets Ghostty.app's
+    # normal TCC grants and prompts.
     cmd = [
-        ghostty_bin,
+        "open", "-na", "/Applications/Ghostty.app", "--args",
         f"--background={background}",
         f"--foreground={foreground}",
     ]
@@ -674,13 +692,36 @@ def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=
         # this deterministic name (project name) later via Hammerspoon.
         cmd.append(f"--title={title}")
     if ssh:
-        # SSH into remote server
-        cmd.extend(["-e", f"ssh {ssh}"])
+        # SSH into remote server. Pass argv as separate tokens (Ghostty's -e
+        # wants command + each arg distinct; a single glued "ssh host" string
+        # is exec'd as a program literally named that, and silently fails).
+        if directory:
+            # For ssh entries `directory` is the *remote* working dir: -t forces
+            # a PTY, cd into it, then hand off to a login shell so the session
+            # lands project-scoped and stays interactive.
+            remote = f"cd {shlex.quote(directory)} && exec $SHELL -l"
+            cmd.extend(["-e", "ssh", "-t", ssh, remote])
+        else:
+            cmd.extend(["-e", "ssh", ssh])
     else:
         # Local directory
         cmd.append(f"--working-directory={directory}")
+        if command:
+            # Optional startup command (config key "command"): run it in the
+            # project directory, then hand off to a login shell so the window
+            # stays interactive after the command exits (e.g. Ctrl-C on a dev
+            # server drops to a normal shell instead of closing the window).
+            shell = os.environ.get("SHELL", "/bin/zsh")
+            cmd.extend(["-e", shell, "-lc", f'{command}; exec "$SHELL" -l'])
     try:
-        subprocess.Popen(cmd, start_new_session=True)
+        # Scrub Claude-session env vars before launching. If the dashboard was
+        # (re)started from inside a Claude session, its environment carries
+        # CLAUDECODE / CLAUDE_CODE_CHILD_SESSION / CLAUDE_CODE_SESSION_ID etc.;
+        # a `claude` started in the new window would inherit them, think it's a
+        # child session of that Claude, and silently turn OFF transcript
+        # persistence (breaking /fork and --resume for that session).
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        subprocess.Popen(cmd, start_new_session=True, env=env)
         return True
     except Exception as e:
         print(f"Error launching ghostty: {e}")
@@ -845,16 +886,90 @@ def focus_window(title, alt="", hint="", sid="", cwd="", mach=""):
         return {"ok": False, "error": str(e)}
 
 
+# ---- Rotating dark-theme background palettes --------------------------------
+# The cockpit + info windows share one near-black base and a synthwave neon
+# treatment; these variants only shift the neon pool + grid HUES (never the
+# base), so every palette stays firmly "dark theme". A tiny head script rotates
+# :root[data-bg] on each load (persisted in localStorage, shared across both
+# windows since same-origin), so the look cycles over time. Injected into both
+# HTML templates via the __BG_VARIANT_CSS__ / __BG_ROTATE_JS__ placeholders so
+# the two pages can never drift out of sync.
+#
+# Default (:root) = synthwave, saturation nudged up a hair from the original.
+BG_VARIANT_CSS = r"""
+        :root{
+            --bg-base: linear-gradient(180deg,#06040c 0%,#0a0616 52%,#06040c 100%);
+            --bg-p1: rgba(255,45,149,.30);
+            --bg-p2: rgba(150,50,245,.34);
+            --bg-p3: rgba(0,225,255,.13);
+            --bg-p4: rgba(190,55,230,.15);
+            --bg-p5: rgba(0,225,255,.17);
+            --bg-grid-h: rgba(255,45,149,.46);
+            --bg-grid-v: rgba(0,225,255,.36);
+        }
+        :root[data-bg="emerald"]{
+            --bg-p1: rgba(16,230,150,.28);  --bg-p2: rgba(20,180,255,.30);
+            --bg-p3: rgba(60,255,185,.13);  --bg-p4: rgba(0,200,160,.16);
+            --bg-p5: rgba(40,230,200,.18);
+            --bg-grid-h: rgba(16,230,150,.44); --bg-grid-v: rgba(40,220,255,.34);
+        }
+        :root[data-bg="sunset"]{
+            --bg-p1: rgba(255,110,40,.30);  --bg-p2: rgba(255,45,110,.30);
+            --bg-p3: rgba(255,190,55,.13);  --bg-p4: rgba(255,90,60,.16);
+            --bg-p5: rgba(255,160,45,.18);
+            --bg-grid-h: rgba(255,120,40,.46); --bg-grid-v: rgba(255,60,120,.34);
+        }
+        :root[data-bg="azure"]{
+            --bg-p1: rgba(40,120,255,.30);  --bg-p2: rgba(95,60,255,.32);
+            --bg-p3: rgba(0,200,255,.14);   --bg-p4: rgba(60,140,255,.16);
+            --bg-p5: rgba(0,185,255,.18);
+            --bg-grid-h: rgba(60,140,255,.44); --bg-grid-v: rgba(0,210,255,.34);
+        }
+        :root[data-bg="crimson"]{
+            --bg-p1: rgba(255,45,80,.30);   --bg-p2: rgba(220,40,140,.32);
+            --bg-p3: rgba(255,90,95,.13);   --bg-p4: rgba(255,60,120,.16);
+            --bg-p5: rgba(255,55,75,.18);
+            --bg-grid-h: rgba(255,55,90,.46); --bg-grid-v: rgba(255,85,160,.34);
+        }
+        :root[data-bg="ultraviolet"]{
+            --bg-p1: rgba(150,60,255,.32);  --bg-p2: rgba(110,55,240,.32);
+            --bg-p3: rgba(185,95,255,.14);  --bg-p4: rgba(95,70,255,.16);
+            --bg-p5: rgba(160,75,255,.18);
+            --bg-grid-h: rgba(160,75,255,.46); --bg-grid-v: rgba(125,95,255,.34);
+        }
+"""
+
+# Runs in <head> before paint so the chosen palette applies without a flash.
+BG_ROTATE_JS = r"""
+    <script>
+    (function(){
+        var VARIANTS = ['synthwave','emerald','sunset','azure','crimson','ultraviolet'];
+        try {
+            var k = 'cockpitBgIndex';
+            var i = parseInt(localStorage.getItem(k) || '-1', 10);
+            if (isNaN(i)) i = -1;
+            i = (i + 1) % VARIANTS.length;
+            localStorage.setItem(k, String(i));
+            document.documentElement.setAttribute('data-bg', VARIANTS[i]);
+        } catch (e) {
+            document.documentElement.setAttribute('data-bg', 'synthwave');
+        }
+    })();
+    </script>
+"""
+
+
 HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Ghostty Launcher</title>
+    __BG_ROTATE_JS__
     <!-- PWA / installable-app metadata (Agent Cockpit) -->
     <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__ICON_V__">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=__ICON_V__">
     <link rel="icon" href="/favicon.ico" sizes="any">
     <meta name="theme-color" content="#00e1ff">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -863,6 +978,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="application-name" content="Agent Cockpit">
     <style>
+        __BG_VARIANT_CSS__
         * { box-sizing: border-box; margin: 0; padding: 0; }
 
         body {
@@ -870,14 +986,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             min-height: 100vh;
             color: #e2e8f0;
             padding: 2rem;
-            /* Synthwave: near-black base with magenta / violet / cyan neon pools. */
+            /* Synthwave: near-black base with rotating neon pools (see BG_VARIANT_CSS). */
             background:
-                radial-gradient(1050px 600px at 10% -6%, rgba(255,45,149,.22), transparent 60%),
-                radial-gradient(1150px 660px at 94% -2%, rgba(140,55,240,.26), transparent 60%),
-                radial-gradient(820px 640px at 16% 44%, rgba(0,225,255,.09), transparent 62%),
-                radial-gradient(860px 680px at 90% 60%, rgba(180,60,220,.11), transparent 62%),
-                radial-gradient(1000px 760px at 78% 114%, rgba(0,225,255,.13), transparent 58%),
-                linear-gradient(180deg, #06040c 0%, #0a0616 52%, #06040c 100%);
+                radial-gradient(1050px 600px at 10% -6%, var(--bg-p1), transparent 60%),
+                radial-gradient(1150px 660px at 94% -2%, var(--bg-p2), transparent 60%),
+                radial-gradient(820px 640px at 16% 44%, var(--bg-p3), transparent 62%),
+                radial-gradient(860px 680px at 90% 60%, var(--bg-p4), transparent 62%),
+                radial-gradient(1000px 760px at 78% 114%, var(--bg-p5), transparent 58%),
+                var(--bg-base);
             background-attachment: fixed;
         }
         /* Synthwave perspective grid receding to a glowing horizon near the
@@ -887,8 +1003,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             content:''; position:fixed; left:0; right:0; bottom:0; height:42vh; z-index:-2;
             pointer-events:none;
             background-image:
-                linear-gradient(rgba(255,45,149,.40) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(0,225,255,.30) 1px, transparent 1px);
+                linear-gradient(var(--bg-grid-h) 1px, transparent 1px),
+                linear-gradient(90deg, var(--bg-grid-v) 1px, transparent 1px);
             background-size: 100% 34px, 3.2vw 100%;
             transform: perspective(320px) rotateX(64deg);
             transform-origin: bottom center;
@@ -989,6 +1105,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         .card:hover .card-edit { opacity: 1; }
         .card-edit:hover { background: rgba(0,0,0,0.5); }
+
+        /* Info button: top-LEFT twin of the edit button. Faintly visible even
+           when not hovering so the info window is discoverable. */
+        .card-info {
+            position: absolute;
+            top: 8px;
+            left: 8px;
+            background: rgba(0,0,0,0.3);
+            border: none;
+            border-radius: 6px;
+            padding: 4px 9px;
+            cursor: pointer;
+            opacity: 0.35;
+            transition: opacity 0.2s, background 0.2s;
+            color: white;
+            font-size: 0.9rem;
+            line-height: 1;
+        }
+        .card:hover .card-info { opacity: 1; }
+        .card-info:hover { background: rgba(0,0,0,0.5); }
 
         .add-card {
             background: rgba(255,255,255,0.05);
@@ -1680,6 +1816,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div class="cockpit-panel" id="cockpit-panel">
                 <div class="gauge-bank" id="gauges" style="display:none"></div>
+                <div class="gauge-bank" id="codex-gauges" style="display:none"></div>
                 <div class="mcluster" id="mcluster"></div>
             </div>
             <div class="machines" id="machines"><div class="none">Connecting…</div></div>
@@ -1719,13 +1856,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
 
                 <div class="form-group">
-                    <label>Directory Path (local)</label>
+                    <label>Directory Path</label>
                     <input type="text" id="project-directory" placeholder="/path/to/project">
+                    <small style="color:#7c89a3;font-size:0.72rem;">Local path — or, if SSH is set, the remote working dir to cd into on connect.</small>
                 </div>
 
                 <div class="form-group">
-                    <label>SSH Command (optional, overrides directory)</label>
+                    <label>SSH Command (optional)</label>
                     <input type="text" id="project-ssh" placeholder="user@hostname">
+                    <small style="color:#7c89a3;font-size:0.72rem;">If set, connects via ssh -t and cd's into Directory Path above.</small>
                 </div>
 
                 <div class="form-group">
@@ -1789,6 +1928,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             container.innerHTML = projects.map((p, i) => `
                 <div class="card" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
+                    <button class="card-info" title="Project info & history" onclick="event.stopPropagation(); openInfo(${i})">ℹ️</button>
                     <button class="card-edit" onclick="event.stopPropagation(); openEditModal(${i})">Edit</button>
                     <div class="card-icon">${p.icon || '📁'}</div>
                     <div class="card-name">${escapeHtml(p.name)}</div>
@@ -1816,6 +1956,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 .replace(/'/g, '&#39;');
         }
 
+        // Open the standalone per-project info window (git history + AI briefing
+        // + a launch-terminal button). A named target keeps re-opening the same
+        // project in the same window rather than piling up tabs.
+        function openInfo(index) {
+            const p = projects[index];
+            if (!p) return;
+            window.open('/project?name=' + encodeURIComponent(p.name),
+                        'ghostty_info_' + p.name,
+                        'width=920,height=1040,menubar=no,toolbar=no,location=no');
+        }
+
         async function launch(index) {
             const p = projects[index];
             await fetch('/api/launch', {
@@ -1826,7 +1977,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     background: p.background,
                     foreground: p.foreground || '#ffffff',
                     ssh: p.ssh || null,
-                    title: p.name || null
+                    title: p.name || null,
+                    command: p.command || null
                 })
             });
         }
@@ -1898,7 +2050,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
 
             const index = parseInt(document.getElementById('edit-index').value);
+            // Spread the existing entry first so config-only fields the form
+            // doesn't know about (e.g. "command") survive an edit-and-save.
             const project = {
+                ...(index >= 0 ? projects[index] : {}),
                 name: document.getElementById('project-name').value,
                 icon: document.getElementById('project-icon').value || '📁',
                 directory: directory,
@@ -2900,9 +3055,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           el.style.display = 'flex';
         }
 
+        // Independent request/mount: a Claude usage failure cannot hide Codex.
+        async function codexUsageTick(){
+          const el = document.getElementById('codex-gauges');
+          if(!el) return;
+          let d;
+          try {
+            const response = await fetch('/api/usage/codex');
+            if(!response.ok) throw new Error('usage unavailable');
+            d = await response.json();
+          } catch(e){
+            if(el.innerHTML){
+              el.title = 'Codex usage could not refresh; showing last known allowance';
+              el.querySelector('.g-reset').textContent = 'cached';
+            }
+            return;
+          }
+          if(!d.available || !d.weekly){ el.style.display='none'; el.innerHTML=''; return; }
+          el.innerHTML = fuelGauge('CODEX WEEK', d.weekly.pct, d.weekly.resets_at);
+          const remaining = 100 - Math.round(d.weekly.pct);
+          el.title = `Codex weekly allowance: ${remaining}% remaining · ${Math.round(d.weekly.pct)}% used`
+            + ` · Resets ${new Date(d.weekly.resets_at).toLocaleString()}`
+            + (d.stale ? ' · Cached; refresh unavailable' : '');
+          const track = el.querySelector('.g-track');
+          track.setAttribute('role', 'meter');
+          track.setAttribute('aria-label', 'Codex weekly allowance remaining');
+          track.setAttribute('aria-valuemin', '0');
+          track.setAttribute('aria-valuemax', '100');
+          track.setAttribute('aria-valuenow', remaining);
+          if(d.stale) el.querySelector('.g-reset').textContent = 'cached · ' + fuelReset(d.weekly.resets_at);
+          el.style.display = 'flex';
+        }
+
         function startCockpit(){
           if(!cockpitTimer){ cockpitTick(); cockpitTimer = setInterval(cockpitTick, 1500); }
-          if(!usageTimer){ usageTick(); usageTimer = setInterval(usageTick, 60000); }
+          if(!usageTimer){
+            const refreshUsage = ()=>{ usageTick(); codexUsageTick(); };
+            refreshUsage(); usageTimer = setInterval(refreshUsage, 60000);
+          }
         }
 
         // Bulk-dismiss every stale card (same soft semantics as ✕: live
@@ -2925,6 +3115,416 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+# Standalone per-project info window (opened from a launcher card's ℹ button as
+# its own browser window). Self-contained: reads ?name= from the URL and pulls
+# the AI briefing (where-we-are + your-work-vs-others), the git timeline, and
+# the project's launch config from the existing /api endpoints. Includes its own
+# "Launch terminal" button so the window is a one-stop project cockpit.
+PROJECT_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Project Info</title>
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    __BG_ROTATE_JS__
+    <style>
+        __BG_VARIANT_CSS__
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            min-height: 100vh; color: #e2e8f0; padding: 1.75rem 2rem 3rem;
+            /* Shares the launcher's rotating palette (see BG_VARIANT_CSS). */
+            background:
+                radial-gradient(1050px 600px at 8% -8%, var(--bg-p1), transparent 60%),
+                radial-gradient(1150px 660px at 96% -4%, var(--bg-p2), transparent 60%),
+                radial-gradient(820px 640px at 16% 44%, var(--bg-p3), transparent 62%),
+                radial-gradient(860px 680px at 90% 60%, var(--bg-p4), transparent 62%),
+                radial-gradient(1000px 760px at 82% 116%, var(--bg-p5), transparent 58%),
+                var(--bg-base);
+            background-attachment: fixed;
+        }
+        /* Perspective grid + scanlines, matching the cockpit. */
+        body::before {
+            content:''; position:fixed; left:0; right:0; bottom:0; height:42vh; z-index:-2;
+            pointer-events:none;
+            background-image:
+                linear-gradient(var(--bg-grid-h) 1px, transparent 1px),
+                linear-gradient(90deg, var(--bg-grid-v) 1px, transparent 1px);
+            background-size: 100% 34px, 3.2vw 100%;
+            transform: perspective(320px) rotateX(64deg);
+            transform-origin: bottom center;
+            mask-image: linear-gradient(to top, #000 0%, rgba(0,0,0,.5) 45%, transparent 100%);
+            -webkit-mask-image: linear-gradient(to top, #000 0%, rgba(0,0,0,.5) 45%, transparent 100%);
+            opacity:.5;
+        }
+        body::after {
+            content:''; position:fixed; inset:0; z-index:-1; pointer-events:none;
+            background: repeating-linear-gradient(to bottom,
+                rgba(255,255,255,.014) 0 1px, transparent 1px 3px);
+        }
+        a { color: #7dd3fc; }
+        .wrap { max-width: 860px; margin: 0 auto; }
+
+        .phead { display: flex; align-items: center; gap: 1rem; margin-bottom: 1.5rem; }
+        .phead .picon {
+            width: 62px; height: 62px; border-radius: 16px; flex: 0 0 auto;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 2rem; box-shadow: 0 6px 22px rgba(0,0,0,.45);
+        }
+        .phead .pname { font-size: 1.6rem; font-weight: 700; line-height: 1.1; }
+        .phead .ppath {
+            font-size: 0.78rem; color: #94a3b8; margin-top: 0.25rem;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            word-break: break-all;
+        }
+        .phead .spacer { flex: 1; }
+        .btn {
+            padding: 0.6rem 1.15rem; border: none; border-radius: 9px;
+            cursor: pointer; font-size: 0.9rem; font-weight: 600;
+            transition: all 0.18s; white-space: nowrap;
+        }
+        .btn-launch {
+            background: linear-gradient(135deg,#ff2d95,#8b5cf6); color: #fff;
+            box-shadow: 0 0 18px -4px rgba(255,45,149,.6);
+        }
+        .btn-launch:hover { filter: brightness(1.1); transform: translateY(-1px); }
+        .btn-ghost {
+            background: rgba(255,255,255,0.08); color: #cbd5e1;
+        }
+        .btn-ghost:hover { background: rgba(255,255,255,0.16); color: #fff; }
+        .btn-ghost.spinning { opacity: 0.55; pointer-events: none; }
+
+        .section { margin-bottom: 1.75rem; }
+        .section > h2 {
+            font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em;
+            color: #7c89a3; margin-bottom: 0.7rem; display: flex; align-items: center; gap: 0.5rem;
+        }
+        .panel {
+            background: rgba(255,255,255,0.04);
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 14px; padding: 1.25rem 1.4rem;
+        }
+        .prose { font-size: 0.95rem; line-height: 1.62; color: #d7deea; }
+        .prose p { margin: 0 0 0.5rem 0; }
+        .prose p:last-child { margin-bottom: 0; }
+        .prose ul { margin: 0.2rem 0 0.4rem 1.1rem; }
+        .prose li { margin: 0.2rem 0; color: #c2ccdb; }
+        .prose strong { color: #f1f5f9; }
+        .prose code {
+            background: rgba(0,0,0,0.4); padding: 0.08rem 0.34rem; border-radius: 5px;
+            font-size: 0.85em; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: #a5f3fc;
+        }
+        .muted { color: #64748b; font-style: italic; }
+
+        /* Your work vs others — two columns on wide screens */
+        .split { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+        @media (max-width: 680px) { .split { grid-template-columns: 1fr; } }
+        .split .panel h3 {
+            font-size: 0.82rem; font-weight: 700; margin-bottom: 0.55rem;
+            display: flex; align-items: center; gap: 0.4rem;
+        }
+        .split .mine h3 { color: #f0abfc; }
+        .split .theirs h3 { color: #7dd3fc; }
+        .split .mine { border-color: rgba(240,171,252,0.22); }
+
+        .meta-line {
+            font-size: 0.75rem; color: #64748b; margin-top: 0.6rem;
+            display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center;
+        }
+        .pill {
+            background: rgba(255,255,255,0.06); border-radius: 999px;
+            padding: 0.15rem 0.6rem; font-size: 0.72rem; color: #94a3b8;
+        }
+
+        /* Timeline */
+        .commit {
+            border-left: 2px solid rgba(255,255,255,0.1);
+            padding: 0.55rem 0 0.55rem 0.9rem; margin-left: 0.4rem;
+        }
+        .commit.mine { border-left-color: #d946ef; }
+        .commit .c-top {
+            display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap;
+            font-size: 0.76rem; color: #8b98ad;
+        }
+        .commit .c-sha {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: #a5b4fc;
+        }
+        .commit .c-author { color: #94a3b8; }
+        .commit .c-author.me { color: #e879f9; font-weight: 600; }
+        .commit .c-stat .add { color: #4ade80; }
+        .commit .c-stat .del { color: #f87171; }
+        .commit .c-subject { font-size: 0.92rem; color: #e2e8f0; margin-top: 0.15rem; }
+        .commit .c-body {
+            font-size: 0.8rem; color: #94a3b8; white-space: pre-wrap;
+            margin-top: 0.25rem; max-height: 8rem; overflow: auto;
+        }
+        .loadmore { margin: 1rem 0 0; }
+        .empty { color: #64748b; padding: 1rem 0; }
+        .load-spin::after {
+            content: '…'; animation: dots 1.2s steps(4,end) infinite;
+        }
+        @keyframes dots { 0%{opacity:.3;} 50%{opacity:1;} 100%{opacity:.3;} }
+    </style>
+</head>
+<body>
+    <div class="wrap">
+        <div class="phead">
+            <div class="picon" id="picon">📁</div>
+            <div>
+                <div class="pname" id="pname">Loading…</div>
+                <div class="ppath" id="ppath"></div>
+            </div>
+            <div class="spacer"></div>
+            <button class="btn btn-launch" id="launch-btn" onclick="launchTerminal()">🖥 Launch terminal</button>
+        </div>
+
+        <div class="section">
+            <h2>📍 Where we are
+                <span class="spacer" style="flex:1"></span>
+                <button class="btn btn-ghost" id="regen-btn" style="font-size:0.72rem;padding:0.3rem 0.7rem"
+                        onclick="loadBriefing(true)">↻ Regenerate</button>
+            </h2>
+            <div class="panel prose" id="where"><span class="load-spin">Generating briefing</span></div>
+            <div class="meta-line" id="brief-meta"></div>
+        </div>
+
+        <div class="section" id="split-section" style="display:none">
+            <h2>👥 Who's been doing what</h2>
+            <div class="split">
+                <div class="panel mine">
+                    <h3>✍️ Your recent work</h3>
+                    <div class="prose" id="your-work"></div>
+                </div>
+                <div class="panel theirs">
+                    <h3>🤝 Others' recent work</h3>
+                    <div class="prose" id="others-work"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2>🕑 Git timeline</h2>
+            <div id="timeline"><div class="empty load-spin">Loading commits</div></div>
+        </div>
+    </div>
+
+    <script>
+        const params = new URLSearchParams(location.search);
+        const PROJECT = params.get('name') || '';
+        let project = null;   // launch config for this project
+        let sbSkip = 0;
+        let myName = '';      // 'me' identity from the briefing, for timeline highlight
+
+        function escapeHtml(str) {
+            return String(str == null ? '' : str)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+        function mdInline(s) {
+            s = escapeHtml(s);
+            s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+            s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+            return s;
+        }
+        // bullets + paragraphs + inline bold/code (matches the main app renderer)
+        function renderMd(text) {
+            const lines = (text || '').replace(/\r/g, '').split('\n');
+            let html = '', inList = false;
+            for (const raw of lines) {
+                const line = raw.trim();
+                const bullet = /^[-*•]\s+(.*)/.exec(line);
+                if (bullet) {
+                    if (!inList) { html += '<ul>'; inList = true; }
+                    html += '<li>' + mdInline(bullet[1]) + '</li>';
+                } else {
+                    if (inList) { html += '</ul>'; inList = false; }
+                    if (line) html += '<p>' + mdInline(line) + '</p>';
+                }
+            }
+            if (inList) html += '</ul>';
+            return html || ('<p>' + escapeHtml(text) + '</p>');
+        }
+        function rel(epoch) {
+            if (!epoch) return '';
+            const s = Date.now() / 1000 - epoch;
+            if (s < 60) return 'just now';
+            if (s < 3600) return Math.floor(s/60) + 'm ago';
+            if (s < 86400) return Math.floor(s/3600) + 'h ago';
+            if (s < 604800) return Math.floor(s/86400) + 'd ago';
+            if (s < 2592000) return Math.floor(s/604800) + 'w ago';
+            if (s < 31536000) return Math.floor(s/2592000) + 'mo ago';
+            return Math.floor(s/31536000) + 'y ago';
+        }
+
+        async function loadProject() {
+            document.title = PROJECT ? PROJECT + ' · Info' : 'Project Info';
+            if (!PROJECT) {
+                document.getElementById('pname').textContent = 'No project specified';
+                return;
+            }
+            try {
+                const res = await fetch('/api/projects');
+                const list = await res.json();
+                project = (list || []).find(p => p.name === PROJECT) || null;
+            } catch (e) { project = null; }
+            document.getElementById('pname').textContent = PROJECT;
+            const icon = document.getElementById('picon');
+            if (project) {
+                icon.textContent = project.icon || '📁';
+                icon.style.background = project.background || '#16213e';
+                icon.style.color = project.foreground || '#fff';
+                document.getElementById('ppath').textContent =
+                    project.ssh ? 'ssh: ' + project.ssh : (project.directory || '');
+            } else {
+                document.getElementById('launch-btn').style.display = 'none';
+            }
+        }
+
+        async function launchTerminal() {
+            if (!project) return;
+            const btn = document.getElementById('launch-btn');
+            const old = btn.textContent;
+            btn.textContent = '🖥 Launching…';
+            try {
+                await fetch('/api/launch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        directory: project.directory,
+                        background: project.background,
+                        foreground: project.foreground || '#ffffff',
+                        ssh: project.ssh || null,
+                        title: project.name || null
+                    })
+                });
+                btn.textContent = '✓ Launched';
+            } catch (e) {
+                btn.textContent = '✕ Failed';
+            }
+            setTimeout(() => { btn.textContent = old; }, 1800);
+        }
+
+        async function loadBriefing(refresh) {
+            const where = document.getElementById('where');
+            const regen = document.getElementById('regen-btn');
+            if (refresh) regen.classList.add('spinning');
+            where.innerHTML = '<span class="load-spin">Generating briefing</span>';
+            document.getElementById('brief-meta').innerHTML = '';
+            let b = null;
+            try {
+                const res = await fetch('/api/storybook/briefing?project=' +
+                    encodeURIComponent(PROJECT) + (refresh ? '&refresh=1' : ''));
+                b = await res.json();
+            } catch (e) { b = null; }
+            regen.classList.remove('spinning');
+            if (!b) { where.innerHTML = '<span class="muted">Briefing unavailable.</span>'; return; }
+            myName = b.me || '';
+            if (b.summary) {
+                where.innerHTML = renderMd(b.summary);
+            } else {
+                const why = ({
+                    'no-api-key': 'No Anthropic API key in the keychain (service “cockpit-anthropic”).',
+                    'no-history': 'This repository has no commit history or PROJECT_STATE.md yet.',
+                    'unknown-project': 'This project is not in the launcher config.'
+                })[b.error] || ('Briefing unavailable (' + (b.error || 'unknown') + ').');
+                where.innerHTML = '<span class="muted">' + escapeHtml(why) + '</span>';
+            }
+            // meta pills
+            const meta = document.getElementById('brief-meta');
+            const pills = [];
+            if (b.contributors && b.contributors.length)
+                pills.push(b.contributors.length + ' contributor' +
+                           (b.contributors.length > 1 ? 's' : ''));
+            if (typeof b.commit_count === 'number')
+                pills.push(b.commit_count + ' recent commits');
+            if (b.has_state) pills.push('PROJECT_STATE.md');
+            if (b.cached) pills.push('cached');
+            else if (b.generated_at_epoch) pills.push('freshly generated');
+            meta.innerHTML = pills.map(p => '<span class="pill">' + escapeHtml(p) + '</span>').join('');
+
+            // me vs others split (multi-contributor repos only)
+            const split = document.getElementById('split-section');
+            if (b.is_multi && (b.your_work || b.others_work)) {
+                split.style.display = '';
+                document.getElementById('your-work').innerHTML = b.your_work
+                    ? renderMd(b.your_work) : '<span class="muted">No recent commits from you.</span>';
+                document.getElementById('others-work').innerHTML = b.others_work
+                    ? renderMd(b.others_work) : '<span class="muted">No recent commits from others.</span>';
+            } else {
+                split.style.display = 'none';
+            }
+        }
+
+        function commitHtml(c) {
+            const isMe = myName && c.author_name &&
+                c.author_name.toLowerCase() === myName.toLowerCase();
+            const body = c.body ? '<div class="c-body">' + escapeHtml(c.body) + '</div>' : '';
+            return '<div class="commit' + (isMe ? ' mine' : '') + '">' +
+                '<div class="c-top">' +
+                    '<span class="c-sha">' + escapeHtml(c.short_sha) + '</span>' +
+                    '<span>' + escapeHtml(c.author_relative) + '</span>' +
+                    '<span class="c-stat"><span class="add">+' + c.insertions + '</span> ' +
+                        '<span class="del">−' + c.deletions + '</span> ' + c.files_changed + 'f</span>' +
+                    '<span class="c-author' + (isMe ? ' me' : '') + '">' +
+                        escapeHtml(c.author_name) + (isMe ? ' (you)' : '') + '</span>' +
+                '</div>' +
+                '<div class="c-subject">' + escapeHtml(c.subject) + '</div>' + body +
+            '</div>';
+        }
+
+        async function loadTimeline(append) {
+            const tl = document.getElementById('timeline');
+            let commits = [];
+            try {
+                const res = await fetch('/api/storybook?project=' +
+                    encodeURIComponent(PROJECT) + '&skip=' + sbSkip);
+                commits = await res.json();
+            } catch (e) { commits = []; }
+            if (!append && (!commits || !commits.length)) {
+                tl.innerHTML = '<div class="empty">No commit history for this project.</div>';
+                return;
+            }
+            const html = (commits || []).map(commitHtml).join('');
+            const more = (commits && commits.length >= 100)
+                ? '<button class="btn btn-ghost loadmore" onclick="loadOlder()">Load older ↓</button>' : '';
+            if (append) {
+                const btn = tl.querySelector('.loadmore');
+                if (btn) btn.remove();
+                tl.insertAdjacentHTML('beforeend', html + more);
+            } else {
+                tl.innerHTML = html + more;
+            }
+        }
+        function loadOlder() { sbSkip += 100; loadTimeline(true); }
+
+        (async function init() {
+            await loadProject();
+            // Briefing carries the 'me' identity used to highlight the timeline,
+            // so run it first, then paint the timeline.
+            await loadBriefing(false);
+            await loadTimeline(false);
+        })();
+    </script>
+</body>
+</html>
+"""
+
+
+# Inject the shared rotating-palette CSS + head script into both pages so the
+# launcher and the info windows always cycle through the same set in lockstep.
+def _inject_bg(tpl):
+    return (tpl.replace("__BG_VARIANT_CSS__", BG_VARIANT_CSS)
+               .replace("__BG_ROTATE_JS__", BG_ROTATE_JS)
+               .replace("__ICON_V__", ICON_VERSION))
+
+
+HTML_TEMPLATE = _inject_bg(HTML_TEMPLATE)
+PROJECT_HTML_TEMPLATE = _inject_bg(PROJECT_HTML_TEMPLATE)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2963,16 +3563,20 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         if route == "/" or route == "/index.html":
             self._send_response(HTML_TEMPLATE)
-        elif self.path == "/manifest.webmanifest":
+        elif route == "/project":
+            # Standalone per-project info window. Static HTML; it reads ?name=
+            # client-side and pulls data from the /api/* endpoints.
+            self._send_response(PROJECT_HTML_TEMPLATE)
+        elif route == "/manifest.webmanifest":
             self._send_response(json.dumps(WEB_MANIFEST),
                                 "application/manifest+json")
-        elif self.path == "/icon-192.png":
+        elif route == "/icon-192.png":
             self._send_asset("icon-192.png", "image/png")
-        elif self.path == "/icon-512.png":
+        elif route == "/icon-512.png":
             self._send_asset("icon-512.png", "image/png")
-        elif self.path == "/apple-touch-icon.png":
+        elif route == "/apple-touch-icon.png":
             self._send_asset("apple-touch-icon.png", "image/png")
-        elif self.path == "/favicon.ico" or self.path == "/favicon.png":
+        elif route == "/favicon.ico" or route == "/favicon.png":
             self._send_asset("favicon.png", "image/png")
         elif self.path == "/api/projects":
             self._send_response(json.dumps(load_config()), "application/json")
@@ -2982,6 +3586,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_response(json.dumps(cockpit_live()), "application/json")
         elif self.path == "/api/usage":
             self._send_response(json.dumps(account_usage()), "application/json")
+        elif self.path == "/api/usage/codex":
+            self._send_response(json.dumps(codex_usage.account_usage()), "application/json")
         elif self.path.startswith("/api/focus"):
             q = parse_qs(urlparse(self.path).query)
             self._send_response(json.dumps(focus_window(q.get("title", [""])[0],
@@ -3000,6 +3606,13 @@ class Handler(BaseHTTPRequestHandler):
             sha = q.get("sha", [""])[0]
             self._send_response(json.dumps(storybook.commit_summary(name, sha)),
                                 "application/json")
+        elif route == "/api/storybook/briefing":
+            q = parse_qs(urlparse(self.path).query)
+            name = q.get("project", [""])[0]
+            refresh = q.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_response(
+                json.dumps(storybook.project_briefing(name, refresh=refresh)),
+                "application/json")
         elif route == "/api/storybook":
             q = parse_qs(urlparse(self.path).query)
             name = q.get("project", [""])[0]
@@ -3029,7 +3642,8 @@ class Handler(BaseHTTPRequestHandler):
                 data["background"],
                 data.get("foreground", "#ffffff"),
                 data.get("ssh"),
-                data.get("title")
+                data.get("title"),
+                data.get("command")
             )
             self._send_response(json.dumps({"ok": success}), "application/json")
 
