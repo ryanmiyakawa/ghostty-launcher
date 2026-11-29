@@ -2628,7 +2628,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     background: #0f172a; border-radius: 8px; padding: 0.6rem 0.75rem; }
         .move-log:empty { display: none; }
 
-        /* ---- Launcher: two columns, Laptop | Minerva ---------------------
+        /* ---- Launcher: two columns, Minerva | Local ----------------------
            Each project appears once, in its home column, grouped into compact
            area rows. Tiles are small (icon + name); secondary actions live in
            a hover row. Under 900px the columns stack, Minerva on top. */
@@ -3695,7 +3695,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function renderCards() {
             const container = document.getElementById('cards');
             if (!container) return;
-            container.innerHTML = launcherColumnHtml('local') + launcherColumnHtml('mini');
+            container.innerHTML = launcherColumnHtml('mini') + launcherColumnHtml('local');
             wireProjectDrag(container);
             applyMiniInfo();
         }
