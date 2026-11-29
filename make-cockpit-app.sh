@@ -1,112 +1,87 @@
 #!/usr/bin/env bash
-# Build "Agent Cockpit.app" into ~/Applications so the dashboard behaves like a
-# real macOS app — launchable from Spotlight/Dock, with its own icon and an
-# app-style (chromeless) window. Idempotent: safe to re-run. No sudo, never
-# touches /Applications.
+# Build "Agent Cockpit.app" into ~/Applications: a small native Cocoa app
+# (macos/AgentCockpit.swift, WKWebView) that shows the dashboard at
+# http://127.0.0.1:8457 in its own window. Being a real long-lived process, it
+# gets a Dock running indicator, Dock clicks / re-launches focus (or reopen) the
+# one window instead of spawning another, and Cmd-Q quits. External links and
+# window.open() to non-localhost URLs go to the default browser.
+#
+# Idempotent: safe to re-run. Requires the Xcode command line tools (swiftc).
+# No sudo, never touches /Applications. If the app is running it is quit,
+# rebuilt in place (same path + bundle id, so Dock/Finder references keep
+# working) and relaunched.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASSETS_DIR="$REPO_DIR/assets"
+SWIFT_SRC="$REPO_DIR/macos/AgentCockpit.swift"
 APP_DIR="$HOME/Applications/Agent Cockpit.app"
+BUNDLE_ID="com.rhmiyakawa.agent-cockpit"
+EXE_NAME="AgentCockpit"
 CONTENTS="$APP_DIR/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
-PORT=8457
-URL="http://127.0.0.1:$PORT/"
 
 echo "Building $APP_DIR"
 
-# --- 0. Clean rebuild of the bundle skeleton ---------------------------------
+# --- 0. Compile first, so a failed build never leaves a broken bundle --------
+if ! xcrun --find swiftc >/dev/null 2>&1; then
+  echo "ERROR: swiftc not found — install the Xcode command line tools (xcode-select --install)." >&2
+  exit 1
+fi
+BUILD_TMP="$(mktemp -d)"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+xcrun swiftc -O -target "$(uname -m)-apple-macos11.0" \
+  -framework Cocoa -framework WebKit \
+  "$SWIFT_SRC" -o "$BUILD_TMP/$EXE_NAME"
+
+# Quit a running copy before replacing its bundle; relaunch it at the end.
+WAS_RUNNING=0
+if pgrep -f "$APP_DIR/Contents/MacOS/" >/dev/null 2>&1; then
+  WAS_RUNNING=1
+  osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    pgrep -f "$APP_DIR/Contents/MacOS/" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
+fi
+
+# --- 1. Clean rebuild of the bundle skeleton ---------------------------------
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS" "$RESOURCES"
+cp "$BUILD_TMP/$EXE_NAME" "$MACOS/$EXE_NAME"
 
-# --- 1. Info.plist ------------------------------------------------------------
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+# --- 2. Info.plist ------------------------------------------------------------
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>            <string>Agent Cockpit</string>
     <key>CFBundleDisplayName</key>     <string>Agent Cockpit</string>
-    <key>CFBundleIdentifier</key>      <string>com.rhmiyakawa.agent-cockpit</string>
+    <key>CFBundleIdentifier</key>      <string>$BUNDLE_ID</string>
     <key>CFBundleVersion</key>         <string>1.0</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleShortVersionString</key><string>2.0</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
-    <key>CFBundleExecutable</key>      <string>launcher</string>
+    <key>CFBundleExecutable</key>      <string>$EXE_NAME</string>
     <key>CFBundleIconFile</key>        <string>AppIcon</string>
-    <key>LSMinimumSystemVersion</key>  <string>10.13</string>
+    <key>NSPrincipalClass</key>        <string>NSApplication</string>
+    <key>LSMinimumSystemVersion</key>  <string>11.0</string>
     <key>LSUIElement</key>             <false/>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key> <true/>
+    <key>NSSupportsAutomaticTermination</key><false/>
+    <key>NSSupportsSuddenTermination</key><false/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key><true/>
+        <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    </dict>
 </dict>
 </plist>
 PLIST
 
-# --- 2. Launcher executable ---------------------------------------------------
-# Health-checks the dashboard, restarts it if down, then opens an app-style
-# window (Chrome --app if available, else the default browser).
-cat > "$MACOS/launcher" <<LAUNCHER
-#!/usr/bin/env bash
-set -u
-URL="$URL"
-RESTART="\$HOME/ghostty-launcher/restart-ghostty-launcher.sh"
-
-# 1. Health check; restart the dashboard service if it's not responding.
-if ! curl -fs --max-time 2 "\$URL" >/dev/null 2>&1; then
-  if [ -x "\$RESTART" ]; then
-    "\$RESTART" >/dev/null 2>&1 || true
-  fi
-  # Wait (up to ~6s) for it to come up.
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    curl -fs --max-time 2 "\$URL" >/dev/null 2>&1 && break
-    sleep 0.5
-  done
-fi
-
-# 2. Open the dashboard as an app-style window.
-#    If a cockpit window is already open in Chrome, focus it instead of
-#    spawning a duplicate. Only touch Chrome via AppleScript when it's already
-#    running — a 'tell' would otherwise auto-launch a full Chrome just to look.
-CHROME="/Applications/Google Chrome.app"
-if [ -d "\$CHROME" ]; then
-  FOCUSED=0
-  if pgrep -x "Google Chrome" >/dev/null 2>&1; then
-    FOCUSED=\$(osascript <<'APPLESCRIPT'
-on run
-    set matchNeedle to "127.0.0.1:8457"
-    try
-        tell application "Google Chrome"
-            if (count of windows) is 0 then return "0"
-            repeat with w in windows
-                repeat with t in (tabs of w)
-                    try
-                        if (URL of t as string) contains matchNeedle then
-                            set index of w to 1
-                            activate
-                            return "1"
-                        end if
-                    end try
-                end repeat
-            end repeat
-        end tell
-    end try
-    return "0"
-end run
-APPLESCRIPT
-)
-  fi
-  # No existing cockpit window (or Chrome wasn't running): create the app
-  # window. The -n is correct here — with none open, it reliably makes the
-  # chromeless --app window (--app is ignored if Chrome is already running).
-  if [ "\$FOCUSED" != "1" ]; then
-    open -na "Google Chrome" --args --app="\$URL"
-  fi
-else
-  open "\$URL"
-fi
-LAUNCHER
-chmod +x "$MACOS/launcher"
-
-# --- 3. App icon (.icns) from the 512 PNG ------------------------------------
+# --- 3. App icon (.icns) from the 1024 (or 512) PNG ------------------------------------
 if [ ! -f "$ASSETS_DIR/icon-512.png" ]; then
   echo "ERROR: $ASSETS_DIR/icon-512.png not found — run the icon generator first." >&2
   exit 1
@@ -139,10 +114,18 @@ rm -rf "$(dirname "$ICONSET")"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%Y%m%d%H%M%S)" \
   "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
 
+# --- 4. Ad-hoc code signature (keeps Gatekeeper/TCC happy for a local build) --
+codesign -s - --force --deep "$APP_DIR"
+
 # Nudge Finder/LaunchServices to pick up the new bundle + icon.
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
   -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "✓ Built $APP_DIR"
-echo "  Launch:  open \"$APP_DIR\""
+if [ "$WAS_RUNNING" = 1 ]; then
+  open "$APP_DIR"
+  echo "  Relaunched (it was running)."
+else
+  echo "  Launch:  open \"$APP_DIR\""
+fi

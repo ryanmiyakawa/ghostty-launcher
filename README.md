@@ -130,6 +130,35 @@ Restart the running service after editing:
 bash ~/.claude/restart-ghostty-launcher.sh
 ```
 
+### Agent Cockpit.app (Dock / Spotlight app)
+
+```bash
+./make-cockpit-app.sh
+```
+
+Builds `~/Applications/Agent Cockpit.app` (bundle id
+`com.rhmiyakawa.agent-cockpit`): a small native Cocoa app,
+`macos/AgentCockpit.swift`, compiled with `swiftc` (needs the Xcode command
+line tools), with the icon from `assets/icon-1024.png`, ad-hoc code-signed. It
+shows the dashboard at `http://127.0.0.1:8457` in a WKWebView window, so it
+behaves like a normal app:
+
+- one process, one main window, with a Dock running indicator while open;
+- clicking the Dock icon or launching it again (Finder, Spotlight, `open`)
+  focuses the existing window, or reopens it if it was closed;
+- closing the window keeps the app running; Cmd-Q quits;
+- the window size and position are remembered, and localStorage persists;
+- the Edit menu makes Cmd-C/V/X/A/Z work in inputs; Cmd-R reloads;
+- links and `window.open()` to non-localhost URLs (e.g. the VPN SAML sign-in)
+  open in the default browser. Localhost pop-ups (the `/project` info page)
+  open as a second app window. `alert`/`confirm`/`prompt` are native dialogs;
+- if the dashboard isn't reachable, it shows a "waiting" page and retries
+  every 2 s. The launchd agent is responsible for restarting the server.
+
+Re-running the script rebuilds in place at the same path and bundle id, so a
+Dock icon pinned to it keeps working. If the app is running, the script quits
+it and launches it again after the rebuild.
+
 ## Requirements
 
 - Python 3.6+
