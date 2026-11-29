@@ -688,7 +688,8 @@ def _remote_path(directory):
     return shlex.quote(directory)
 
 
-def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server):
+def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
+                 session=None):
     """argv (after Ghostty's -e) for an ssh/mosh project.
 
     tmux=True attaches to (or creates) a persistent session named after the
@@ -698,7 +699,8 @@ def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server):
     """
     cd = f"cd {_remote_path(directory)} && " if directory else ""
     if tmux:
-        remote = f"{cd}exec tmux new-session -A -s {_tmux_session_name(title, directory)}"
+        name = _tmux_session_name(session, None) if session else _tmux_session_name(title, directory)
+        remote = f"{cd}exec tmux new-session -A -s {name}"
         if command:
             # Only runs when the session is first created; -A ignores it on attach.
             remote += " " + shlex.quote(f'{command}; exec "$SHELL" -l')
@@ -720,7 +722,7 @@ def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server):
 
 
 def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None, command=None,
-                   tmux=False, transport="ssh", mosh_server=None):
+                   tmux=False, transport="ssh", mosh_server=None, session=None):
     # Only expand ~ locally. For ssh entries `directory` is a remote path, so
     # leave ~ intact and let the remote shell expand it against its own $HOME.
     if not ssh:
@@ -748,7 +750,8 @@ def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=
         # For ssh entries `directory` is the *remote* working dir; see
         # _remote_argv for the plain / tmux / mosh variants.
         cmd.append("-e")
-        cmd.extend(_remote_argv(ssh, directory, title, command, tmux, transport, mosh_server))
+        cmd.extend(_remote_argv(ssh, directory, title, command, tmux, transport, mosh_server,
+                                session))
     else:
         # Local directory
         cmd.append(f"--working-directory={directory}")
@@ -772,6 +775,573 @@ def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=
     except Exception as e:
         print(f"Error launching ghostty: {e}")
         return False
+
+
+# ---- Laptop / Mac mini homes -------------------------------------------------
+# Each launcher project lives on the laptop ("local") or the Mac mini ("mini"),
+# its `home`. A plain card click launches it at home; projects allowed on both
+# (`hosts`, default both) also get an "open on the other machine" button. Mini
+# launches are always mosh + a persistent tmux session (`tmux_session`, or one
+# derived from the name). Entries whose `ssh` names some OTHER host are generic
+# remotes and keep the old explicit ssh/tmux/mosh behaviour untouched.
+MINI_SSH = "rm-mini"
+HOSTS = ("local", "mini")
+AREAS = ("hooktheory", "euvt", "cxro", "personal", "system")
+HOME_DIR = os.path.expanduser("~")
+CLAUDE_GITIGNORE = os.path.expanduser("~/.claude/.gitignore")
+CLAUDE_SYNC = os.path.expanduser("~/.claude/sync.sh")
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+
+
+def _is_generic_remote(p):
+    ssh = (p.get("ssh") or "").strip()
+    return bool(ssh) and ssh != MINI_SSH
+
+
+def project_home(p):
+    if _is_generic_remote(p):
+        return "remote"
+    if p.get("home") in HOSTS:
+        return p["home"]
+    return "mini" if (p.get("ssh") or "").strip() == MINI_SSH else "local"
+
+
+def project_hosts(p):
+    if _is_generic_remote(p):
+        return []
+    hosts = [h for h in (p.get("hosts") or []) if h in HOSTS]
+    return hosts or list(HOSTS)
+
+
+def project_tmux_session(p):
+    explicit = (p.get("tmux_session") or "").strip()
+    if explicit:
+        return _tmux_session_name(explicit, None)
+    return _tmux_session_name(p.get("name"), p.get("directory"))
+
+
+def project_path(p):
+    """Absolute path of the project. The mini uses the same home path."""
+    return os.path.normpath(os.path.expanduser(p.get("directory") or "~"))
+
+
+def _mini_dir(directory):
+    """Directory as the mini should see it: ~/… form when under our home."""
+    d = os.path.normpath(os.path.expanduser(directory or "~"))
+    if d == HOME_DIR:
+        return "~"
+    if d.startswith(HOME_DIR + "/"):
+        return "~/" + d[len(HOME_DIR) + 1:]
+    return d
+
+
+def find_project(name):
+    for p in load_config():
+        if isinstance(p, dict) and p.get("name") == name:
+            return p
+    return None
+
+
+def resolve_launch(p, host=None):
+    """kwargs for launch_ghostty() for project `p` on `host` (default: home)."""
+    base = {
+        "directory": p.get("directory") or "~",
+        "background": p.get("background") or "#1a1a2e",
+        "foreground": p.get("foreground") or "#ffffff",
+        # The window --title stays the project name: the Cockpit focuses
+        # windows by it.
+        "title": p.get("name") or None,
+        "command": p.get("command") or None,
+    }
+    if _is_generic_remote(p):
+        return dict(base, ssh=p["ssh"].strip(), tmux=bool(p.get("tmux")),
+                    transport=p.get("transport") or "ssh",
+                    mosh_server=p.get("mosh_server"),
+                    session=(p.get("tmux_session") or None))
+    host = host or project_home(p)
+    if host not in project_hosts(p):
+        raise ValueError(f"{p.get('name')} can't launch on {host}")
+    if host == "mini":
+        return dict(base, directory=_mini_dir(base["directory"]), ssh=MINI_SSH,
+                    tmux=True, transport="mosh",
+                    mosh_server=p.get("mosh_server") or MOSH_SERVER_DEFAULT,
+                    session=project_tmux_session(p))
+    return dict(base, ssh=None, tmux=False, transport="ssh", mosh_server=None,
+                session=None)
+
+
+def claude_memory_key(path):
+    """~/.claude/projects/<key> folder name: every non-alphanumeric -> '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+# ---- Mini tmux poller ----------------------------------------------------------
+# A background thread asks the mini for its tmux sessions every ~15 s (and,
+# every ~60 s, whether the non-home copy of each two-host project has
+# uncommitted changes). Requests only ever read the cache, never block on ssh.
+MINI_POLL_SECS = 15
+DIRTY_POLL_SECS = 60
+_mini_cache = {"reachable": None, "updated": 0, "sessions": {}, "dirty": {}}
+_mini_lock = threading.Lock()
+_mini_wake = threading.Event()
+_CLAUDE_CMD = re.compile(r"^(claude|\d+\.\d+\.\d+)$")
+
+
+def _run(argv, timeout=30, cwd=None):
+    """(returncode, combined output); rc 124 on timeout, 127 if not found."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           cwd=cwd, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return 124, out
+    except OSError as e:
+        return 127, str(e)
+
+
+def _run_on(host, script, timeout=30):
+    """Run a shell snippet in a login zsh on `host` ("local" or "mini")."""
+    if host == "mini":
+        return _run(["ssh", *SSH_OPTS, MINI_SSH, "zsh -lc " + shlex.quote(script)],
+                    timeout=timeout)
+    return _run(["/bin/zsh", "-lc", script], timeout=timeout)
+
+
+def _dirty_targets():
+    """[(project name, other host, abs path)] for two-host projects."""
+    out = []
+    for p in load_config():
+        if not isinstance(p, dict) or _is_generic_remote(p):
+            continue
+        hosts = project_hosts(p)
+        home = project_home(p)
+        if len(hosts) < 2 or not p.get("directory"):
+            continue
+        path = project_path(p)
+        if path == HOME_DIR:
+            continue
+        other = "local" if home == "mini" else "mini"
+        out.append((p.get("name", ""), other, path))
+    return out
+
+
+_DIRTY_SNIPPET = ('if [ -d {q} ] && git -C {q} rev-parse --is-inside-work-tree '
+                  '>/dev/null 2>&1; then printf "DIRTY\\t%s\\t%s\\n" {n} '
+                  '"$(git -C {q} status --porcelain 2>/dev/null | wc -l | tr -d \' \')"; fi')
+
+
+def _poll_mini_once(check_dirty):
+    script = ('tmux list-sessions -F "S\t#{session_name}\t#{session_attached}" 2>/dev/null; '
+              'tmux list-panes -a -F "P\t#{session_name}\t#{pane_current_command}" 2>/dev/null; ')
+    targets = _dirty_targets() if check_dirty else []
+    mini_t = [(n, path) for n, other, path in targets if other == "mini"]
+    for i, (n, path) in enumerate(mini_t):
+        script += _DIRTY_SNIPPET.format(q=shlex.quote(path), n=i) + "; "
+    script += "echo OK"
+    rc, out = _run_on("mini", script, timeout=25)
+    reachable = rc == 0 and "OK" in out.splitlines()
+    sessions, dirty = {}, {}
+    if reachable:
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if parts[0] == "S" and len(parts) >= 3:
+                try:
+                    att = int(parts[2])
+                except ValueError:
+                    att = 0
+                sessions[parts[1]] = {"attached": att, "claude": False, "panes": 0}
+            elif parts[0] == "P" and len(parts) >= 3:
+                s = sessions.setdefault(parts[1], {"attached": 0, "claude": False, "panes": 0})
+                s["panes"] += 1
+                if _CLAUDE_CMD.match(parts[2].strip()):
+                    s["claude"] = True
+            elif parts[0] == "DIRTY" and len(parts) >= 3:
+                try:
+                    n = int(parts[2])
+                    name = mini_t[int(parts[1])][0]
+                except (ValueError, IndexError):
+                    continue
+                if n:
+                    dirty[name] = {"host": "mini", "files": n}
+    if check_dirty:
+        for name, other, path in targets:
+            if other != "local" or not os.path.isdir(path):
+                continue
+            rc2, o2 = _run(["git", "-C", path, "status", "--porcelain"], timeout=15)
+            if rc2 == 0 and o2.strip():
+                dirty[name] = {"host": "local", "files": len(o2.strip().splitlines())}
+    with _mini_lock:
+        _mini_cache["reachable"] = reachable
+        _mini_cache["updated"] = time.time()
+        _mini_cache["sessions"] = sessions if reachable else {}
+        if check_dirty:
+            # Keep the laptop-side results even if the mini is unreachable.
+            if not reachable:
+                dirty.update({k: v for k, v in _mini_cache["dirty"].items()
+                              if v.get("host") == "mini"})
+            _mini_cache["dirty"] = dirty
+
+
+def _mini_poll_loop():
+    last_dirty = 0
+    while True:
+        try:
+            now = time.time()
+            check = now - last_dirty >= DIRTY_POLL_SECS
+            _poll_mini_once(check)
+            if check:
+                last_dirty = now
+        except Exception as e:  # never let the poller die
+            print(f"mini poll error: {e}")
+        _mini_wake.wait(MINI_POLL_SECS)
+        _mini_wake.clear()
+
+
+def start_mini_poller():
+    threading.Thread(target=_mini_poll_loop, name="mini-poll", daemon=True).start()
+
+
+def mini_sessions():
+    """Cached mini tmux state, mapped onto launcher projects."""
+    with _mini_lock:
+        c = json.loads(json.dumps(_mini_cache))
+    out = {"reachable": bool(c["reachable"]), "pending": c["reachable"] is None,
+           "updated": c["updated"], "sessions": c["sessions"], "dirty": c["dirty"],
+           "projects": {}}
+    for p in load_config():
+        if not isinstance(p, dict) or "mini" not in project_hosts(p):
+            continue
+        sess = project_tmux_session(p)
+        s = c["sessions"].get(sess)
+        out["projects"][p.get("name", "")] = {
+            "session": sess, "live": bool(s),
+            "attached": (s or {}).get("attached", 0),
+            "claude": bool((s or {}).get("claude")),
+        }
+    return out
+
+
+# ---- Move a project between laptop and mini ------------------------------------
+_REDACT = re.compile(r"(//)[^/@\s]+@")
+_move_lock = threading.Lock()
+
+
+def _redact(text):
+    return _REDACT.sub(r"\1***@", text or "")
+
+
+_PREFLIGHT = r'''
+p={q}
+if [ ! -d "$p" ]; then echo "STATE missing"; echo PREFLIGHT-END; exit 0; fi
+cd "$p" || {{ echo "STATE unreadable"; echo PREFLIGHT-END; exit 0; }}
+if top=$(git rev-parse --show-toplevel 2>/dev/null); then
+  if [ "$top" != "$(pwd -P)" ]; then echo "STATE subdir"; echo "TOP $top"; echo PREFLIGHT-END; exit 0; fi
+  echo "STATE git"
+  b=$(git symbolic-ref --short -q HEAD)
+  echo "BRANCH $b"
+  echo "HEAD $(git rev-parse --short HEAD 2>/dev/null)"
+  r=$(git config "branch.$b.remote" 2>/dev/null); [ -z "$r" ] && r=origin
+  echo "REMOTE $(git remote get-url "$r" 2>/dev/null)"
+  git status --porcelain 2>/dev/null | sed 's/^/DIRTY /'
+  if git rev-parse --abbrev-ref '@{{u}}' >/dev/null 2>&1; then
+    echo "UPSTREAM $(git rev-parse --abbrev-ref '@{{u}}')"
+    git log --oneline '@{{u}}..' 2>/dev/null | sed 's/^/AHEAD /'
+  else echo "NOUPSTREAM"; fi
+else echo "STATE plain"; fi
+{extras}
+echo "PREFLIGHT-END"
+'''
+
+
+def _preflight(host, path, extras=()):
+    ex = "\n".join(f'[ -e {shlex.quote(e)} ] && echo "EXTRA {i}"'
+                   for i, e in enumerate(extras))
+    rc, out = _run_on(host, _PREFLIGHT.format(q=shlex.quote(path), extras=ex), timeout=40)
+    info = {"ok": rc == 0 and "PREFLIGHT-END" in out, "state": None, "branch": "",
+            "head": "", "remote": "", "upstream": None, "dirty": [], "ahead": [],
+            "extras": [], "top": "", "raw": ""}
+    if not info["ok"]:
+        info["raw"] = _redact(out.strip())[-800:]
+        return info
+    for line in out.splitlines():
+        k, _, v = line.partition(" ")
+        if k == "STATE":
+            info["state"] = v
+        elif k == "BRANCH":
+            info["branch"] = v
+        elif k == "HEAD":
+            info["head"] = v
+        elif k == "REMOTE":
+            info["remote"] = v.strip()
+        elif k == "DIRTY":
+            info["dirty"].append(v)
+        elif k == "UPSTREAM":
+            info["upstream"] = v
+        elif k == "AHEAD":
+            info["ahead"].append(v)
+        elif k == "EXTRA":
+            try:
+                info["extras"].append(extras[int(v)])
+            except (ValueError, IndexError):
+                pass
+        elif k == "TOP":
+            info["top"] = v
+    return info
+
+
+def _ensure_memory_unignored(key, path=CLAUDE_GITIGNORE):
+    """Add `!/projects/<key>/` to ~/.claude/.gitignore (next to the hp3 line)
+    unless present. Returns "added" / "present"."""
+    line = f"!/projects/{key}/"
+    with open(path) as f:
+        lines = f.read().splitlines()
+    if line in (l.strip() for l in lines):
+        return "present"
+    anchor = "!/projects/-Users-rhmiyakawa-Documents-Sites-Hooktheory-hp3/"
+    idx = next((i for i, l in enumerate(lines) if l.strip() == anchor), None)
+    if idx is None:   # fall back to after any other project un-ignore line
+        idx = max((i for i, l in enumerate(lines) if l.startswith("!/projects/-")),
+                  default=len(lines) - 1)
+    lines.insert(idx + 1, line)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return "added"
+
+
+def _rsync(src_host, dst_host, src, dst, timeout=900):
+    """rsync -a src -> dst between the laptop and the mini (one side local)."""
+    def spec(host, pth):
+        # Plain rsync: remote paths go through the remote shell, so quote them.
+        return f"{MINI_SSH}:{shlex.quote(pth)}" if host == "mini" else pth
+    return _run(["rsync", "-a", "--exclude", ".DS_Store", "-e", "ssh " + " ".join(SSH_OPTS),
+                 spec(src_host, src), spec(dst_host, dst)], timeout=timeout)
+
+
+def move_project(name, to, dry_run=True, skip_memory_sync=False):
+    log = []
+
+    def step(title, ok=True, detail="", **extra):
+        e = {"step": title, "ok": ok, "detail": _redact(detail)}
+        e.update(extra)
+        log.append(e)
+        return ok
+
+    def result(ok):
+        return {"ok": ok, "dry_run": dry_run, "name": name, "to": to, "log": log}
+
+    p = find_project(name)
+    if not p:
+        step("find project", False, f"no project named {name!r}")
+        return result(False)
+    if _is_generic_remote(p):
+        step("check project", False, "generic ssh projects can't be moved")
+        return result(False)
+    if to not in HOSTS:
+        step("check destination", False, f"unknown destination {to!r}")
+        return result(False)
+    src = project_home(p)
+    if src == to:
+        step("check destination", False, f"{name} already lives on {to}")
+        return result(False)
+    if to not in project_hosts(p):
+        step("check destination", False, f"{name} is restricted to {project_hosts(p)}")
+        return result(False)
+    path = project_path(p)
+    if path == HOME_DIR or path == "/":
+        step("check path", False, f"refusing to move the whole directory {path}")
+        return result(False)
+    extras = [e.strip().strip("/") for e in (p.get("sync_extra") or [])
+              if isinstance(e, str) and e.strip() and ".." not in e.split("/")
+              and not e.strip().startswith("/")]
+    label = {"local": "laptop", "mini": "mini"}
+
+    if not _move_lock.acquire(blocking=False):
+        step("lock", False, "another move is already running")
+        return result(False)
+    try:
+        # 1. Preflight the source copy.
+        pre = _preflight(src, path, extras)
+        if not pre["ok"]:
+            step(f"preflight {label[src]}", False, "could not inspect source: " + pre["raw"])
+            return result(False)
+        st = pre["state"]
+        if st == "missing":
+            step(f"preflight {label[src]}", False, f"{path} does not exist on the {label[src]}")
+            return result(False)
+        if st == "subdir":
+            step(f"preflight {label[src]}", False,
+                 f"{path} is inside the git repo {pre['top']}; move that repo instead")
+            return result(False)
+        if st == "unreadable":
+            step(f"preflight {label[src]}", False, f"can't cd into {path}")
+            return result(False)
+        is_git = st == "git"
+        if is_git:
+            problems = []
+            if pre["dirty"]:
+                problems.append(f"{len(pre['dirty'])} uncommitted change(s)")
+            if not pre["branch"]:
+                problems.append("detached HEAD")
+            if pre["upstream"] is None:
+                problems.append("current branch has no upstream")
+            if pre["ahead"]:
+                problems.append(f"{len(pre['ahead'])} unpushed commit(s)")
+            if not pre["remote"]:
+                problems.append("no git remote")
+            if problems:
+                step(f"preflight {label[src]}", False, "; ".join(problems),
+                     files=pre["dirty"][:200], commits=pre["ahead"][:100])
+                return result(False)
+            step(f"preflight {label[src]}", True,
+                 f"git repo clean, branch {pre['branch']} @ {pre['head']} "
+                 f"pushed to {pre['upstream']}")
+        else:
+            step(f"preflight {label[src]}", True, "not a git repo: will rsync the folder")
+        if extras:
+            missing = [e for e in extras if e not in pre["extras"]]
+            step("extra files", True,
+                 f"will copy: {', '.join(pre['extras']) or 'none'}"
+                 + (f"; not present: {', '.join(missing)}" if missing else ""))
+
+        # Warn if a live session is still sitting in the source copy.
+        if src == "mini":
+            live = mini_sessions()["projects"].get(name, {})
+            if live.get("live"):
+                step("mini tmux session", True,
+                     f"session {live['session']} is still running on the mini "
+                     f"({'claude running' if live.get('claude') else 'no claude'}); "
+                     "it is left alone")
+
+        # 2. Preflight the destination (read-only).
+        dst = _preflight(to, path)
+        if not dst["ok"]:
+            step(f"check {label[to]}", False, "could not inspect destination: " + dst["raw"])
+            return result(False)
+        dstate = dst["state"]
+        if is_git:
+            if dstate == "missing":
+                plan = f"will git clone into {path}"
+            elif dstate == "git":
+                if dst["dirty"]:
+                    step(f"check {label[to]}", False,
+                         f"destination copy has {len(dst['dirty'])} uncommitted change(s)",
+                         files=dst["dirty"][:200])
+                    return result(False)
+                if dst["ahead"]:
+                    step(f"check {label[to]}", False,
+                         f"destination copy has {len(dst['ahead'])} unpushed commit(s)",
+                         commits=dst["ahead"][:100])
+                    return result(False)
+                switch = (f"; will check out {pre['branch']} (currently "
+                          f"{dst['branch'] or 'detached HEAD'})"
+                          if dst["branch"] != pre["branch"] else "")
+                plan = (f"existing clean clone @ {dst['head']}{switch}; "
+                        "will git pull --ff-only")
+            else:
+                step(f"check {label[to]}", False,
+                     f"{path} exists on the {label[to]} but is not a git repo ({dstate})")
+                return result(False)
+        else:
+            if dstate == "git":
+                step(f"check {label[to]}", False,
+                     f"{path} on the {label[to]} is a git repo but the source isn't")
+                return result(False)
+            plan = ("will create and rsync" if dstate == "missing"
+                    else "exists; will rsync over it (no deletes)")
+        step(f"check {label[to]}", True, plan)
+        if p.get("setup"):
+            step("plan: setup", True, f"will run on {label[to]}: {p['setup']}")
+        key = claude_memory_key(path)
+        step("plan: claude memory", True, f"will ensure !/projects/{key}/ is synced")
+        if dry_run:
+            step("dry run", True, f"would set home → {label[to]}")
+            return result(True)
+
+        # 3. Bring the destination up to date.
+        q = shlex.quote(path)
+        if is_git:
+            if dstate == "missing":
+                parent = shlex.quote(os.path.dirname(path))
+                rc, out = _run_on(to, f"mkdir -p {parent} && git clone -q --branch "
+                                      f"{shlex.quote(pre['branch'])} "
+                                      f"{shlex.quote(pre['remote'])} {q} 2>&1", timeout=900)
+                if not step("git clone", rc == 0, out.strip()[-1500:] or "cloned"):
+                    return result(False)
+            else:
+                br = shlex.quote(pre["branch"])
+                rc, out = _run_on(to, f"cd {q} && git fetch -q && "
+                                      f"{{ [ \"$(git symbolic-ref --short -q HEAD)\" = {br} ] "
+                                      f"|| git checkout -q {br}; }} && git pull -q --ff-only 2>&1",
+                                  timeout=600)
+                if not step("git pull --ff-only", rc == 0, out.strip()[-1500:] or "up to date"):
+                    return result(False)
+            rc, out = _run_on(to, f"cd {q} && git rev-parse --short HEAD")
+            step("destination HEAD", True,
+                 f"{out.strip()} (source {pre['head']})"
+                 + ("" if out.strip() == pre["head"] else
+                    " differs: source may be behind its upstream"))
+        else:
+            if to == "mini":
+                rc, out = _run_on("mini", f"mkdir -p {q}")
+            else:
+                os.makedirs(path, exist_ok=True)
+                rc, out = 0, ""
+            if not step("create destination", rc == 0, out.strip()):
+                return result(False)
+            rc, out = _rsync(src, to, path + "/", path + "/")
+            if not step("rsync folder", rc == 0, out.strip()[-1500:] or "copied"):
+                return result(False)
+
+        # 4. Extra (gitignored) files.
+        for e in pre["extras"]:
+            sub = os.path.dirname(e)
+            dparent = os.path.join(path, sub) if sub else path
+            if to == "mini":
+                _run_on("mini", f"mkdir -p {shlex.quote(dparent)}")
+            else:
+                os.makedirs(dparent, exist_ok=True)
+            rc, out = _rsync(src, to, os.path.join(path, e), dparent + "/")
+            step(f"copy {e}", rc == 0, out.strip()[-800:] or "copied")
+
+        # 5. Setup command.
+        if p.get("setup"):
+            rc, out = _run_on(to, f"cd {q} && {p['setup']}", timeout=600)
+            if rc == 124:
+                step("setup", False, f"timed out after 10 min; run it manually: "
+                                     f"cd {path} && {p['setup']}")
+            else:
+                step("setup", rc == 0, out.strip()[-2000:] or "done")
+
+        # 6. Claude memory sync.
+        if skip_memory_sync:
+            step("claude memory", True, "skipped (skip_memory_sync)")
+        else:
+            try:
+                state = _ensure_memory_unignored(key)
+                step("claude memory .gitignore", True, f"!/projects/{key}/ {state}")
+            except OSError as e:
+                step("claude memory .gitignore", False, str(e))
+            rc, out = _run([CLAUDE_SYNC], timeout=120)
+            step("sync.sh (laptop)", rc == 0, out.strip()[-800:] or "synced")
+            rc, out = _run_on("mini", "~/.claude/sync.sh", timeout=120)
+            step("sync.sh (mini)", rc == 0, out.strip()[-800:] or "synced")
+
+        # 7. Flip home and save.
+        cfg = load_config()
+        for entry in cfg:
+            if isinstance(entry, dict) and entry.get("name") == name:
+                entry["home"] = to
+                if (entry.get("ssh") or "").strip() == MINI_SSH:
+                    entry["ssh"] = None
+        save_config(cfg)
+        step("set home", True, f"{name} now lives on the {label[to]}")
+        _mini_wake.set()
+        return result(all(e["ok"] for e in log))
+    finally:
+        _move_lock.release()
 
 
 # Hammerspoon runs a tiny focus server on 127.0.0.1:8460 (see
@@ -814,7 +1384,9 @@ def host_window_titles():
     focus deterministically. Exact alias match first, then user@host host
     part, then the ~/.ssh/config-resolved HostName."""
     out = {}
-    projects = [p for p in load_config() if (p.get("ssh") or "").strip()]
+    projects = [dict(p, ssh=(p.get("ssh") or (MINI_SSH if project_home(p) == "mini" else "")))
+                for p in load_config()]
+    projects = [p for p in projects if (p.get("ssh") or "").strip()]
     for h in cockpit_hosts():
         name = h.get("name", h["ssh"])
         target = (h.get("ssh") or "").strip()
@@ -1189,6 +1761,48 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         .add-card .card-icon { font-size: 2.5rem; }
 
+        /* Launcher: filter bar, per-area sections, host badges, live dots */
+        .launcher-bar { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1.1rem; }
+        .seg { display: inline-flex; background: rgba(255,255,255,0.06); border-radius: 999px; padding: 3px; }
+        .seg button { background: none; border: none; color: #94a3b8; padding: 4px 13px;
+                      border-radius: 999px; cursor: pointer; font-size: 0.8rem; }
+        .seg button.active { background: rgba(255,255,255,0.16); color: #fff; }
+        .mini-status { font-size: 0.75rem; color: #7c89a3; }
+        .area-section { margin-bottom: 1.6rem; }
+        .area-head { font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
+                     color: #94a3b8; margin: 0 0 0.6rem 2px; font-weight: 600; }
+        .area-head .n { opacity: 0.45; margin-left: 0.35rem; }
+        .area-section.empty { display: none; }
+        body.proj-dragging .area-section.empty { display: block; }
+        .area-section.empty .cards { min-height: 70px; border: 2px dashed rgba(255,255,255,0.15); border-radius: 16px; }
+        .cards.drop-zone { outline: 2px dashed #8fd4a5; outline-offset: 6px; border-radius: 16px; }
+        .card.filtered { display: none; }
+        .card-loc { position: absolute; bottom: 8px; right: 8px; font-size: 0.66rem; line-height: 1.4;
+                    background: rgba(0,0,0,0.28); padding: 1px 7px; border-radius: 999px; opacity: 0.75;
+                    max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .card-status { position: absolute; bottom: 9px; left: 10px; display: flex; gap: 6px; align-items: center; }
+        .card-live { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; opacity: 0.8; }
+        .card-live.on { background: #4ade80; border-color: #4ade80; box-shadow: 0 0 6px #4ade80; opacity: 1; }
+        .card-live.unknown { opacity: 0.3; border-style: dotted; }
+        .card-warn { font-size: 0.8rem; line-height: 1; }
+        .card-alt { margin-top: 0.6rem; background: rgba(0,0,0,0.3); border: none; color: inherit;
+                    border-radius: 999px; font-size: 0.7rem; padding: 3px 10px; cursor: pointer;
+                    opacity: 0; transition: opacity 0.2s; }
+        .card:hover .card-alt { opacity: 0.9; }
+        .card-alt:hover { background: rgba(0,0,0,0.5); opacity: 1; }
+        .form-group select { width: 100%; padding: 0.7rem 1rem; border: 1px solid #334155; border-radius: 8px;
+                             background: #0f172a; color: #e2e8f0; font-size: 1rem; }
+        .form-row { display: flex; gap: 0.75rem; }
+        .form-row .form-group { flex: 1; }
+        .move-log { margin-top: 0.75rem; font-size: 0.78rem; max-height: 260px; overflow-y: auto;
+                    background: #0f172a; border-radius: 8px; padding: 0.6rem 0.75rem; }
+        .move-log:empty { display: none; }
+        .move-log .ms { margin: 0.2rem 0; white-space: pre-wrap; word-break: break-word; }
+        .move-log .ms.bad { color: #fca5a5; }
+        .move-log .ms b { color: #e2e8f0; }
+        .move-log details { margin: 0.15rem 0 0.3rem 1.2rem; color: #94a3b8; }
+        details.adv summary { cursor: pointer; color: #94a3b8; font-size: 0.85rem; margin-bottom: 0.75rem; }
+
         /* Modal */
         .modal-overlay {
             display: none;
@@ -1208,6 +1822,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             padding: 2rem;
             width: 90%;
             max-width: 450px;
+            max-height: 92vh;
+            overflow-y: auto;
             box-shadow: 0 25px 50px rgba(0,0,0,0.5);
         }
 
@@ -1874,7 +2490,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div id="view-launcher" style="display:none">
-            <div class="cards" id="cards"></div>
+            <div class="launcher-bar">
+                <div class="seg" id="launcher-filter">
+                    <button data-f="all" onclick="setLauncherFilter('all')">All</button>
+                    <button data-f="mini" onclick="setLauncherFilter('mini')">🖥 Mini</button>
+                    <button data-f="local" onclick="setLauncherFilter('local')">💻 Local</button>
+                </div>
+                <span class="mini-status" id="mini-status"></span>
+            </div>
+            <div id="cards"></div>
         </div>
 
         <div id="view-status" style="display:none">
@@ -1906,6 +2530,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <input type="text" id="project-icon" placeholder="📁" maxlength="4">
                 </div>
 
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Area</label>
+                        <select id="project-area">
+                            <option value="hooktheory">Hooktheory</option>
+                            <option value="euvt">EUVT</option>
+                            <option value="cxro">CXRO</option>
+                            <option value="personal">Personal</option>
+                            <option value="system">System</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Home</label>
+                        <select id="project-home">
+                            <option value="local">💻 Laptop</option>
+                            <option value="mini">🖥 Mini</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="form-group" id="move-group" style="display:none">
+                    <button type="button" class="btn btn-secondary" id="move-btn" onclick="toggleMovePanel()">Move…</button>
+                    <div id="move-panel" style="display:none; margin-top:0.75rem">
+                        <small style="color:#7c89a3;font-size:0.72rem;display:block;margin-bottom:0.6rem" id="move-desc"></small>
+                        <div style="display:flex;gap:0.5rem">
+                            <button type="button" class="btn btn-secondary" id="move-dry" onclick="runMove(true)">Check (dry run)</button>
+                            <button type="button" class="btn btn-primary" id="move-go" onclick="runMove(false)">Move</button>
+                        </div>
+                        <div class="move-log" id="move-log"></div>
+                    </div>
+                </div>
+
                 <div class="form-group">
                     <label>Directory Path</label>
                     <input type="text" id="project-directory" placeholder="/path/to/project">
@@ -1913,9 +2569,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
 
                 <div class="form-group">
-                    <label>SSH Command (optional)</label>
+                    <label>SSH Command (optional, other hosts)</label>
                     <input type="text" id="project-ssh" placeholder="user@hostname">
-                    <small style="color:#7c89a3;font-size:0.72rem;">If set, connects via ssh -t and cd's into Directory Path above.</small>
+                    <small style="color:#7c89a3;font-size:0.72rem;">For hosts other than the mini (use Home for that). If set, connects via ssh -t and cd's into Directory Path above; Home is then ignored.</small>
                 </div>
 
                 <div class="form-group">
@@ -1927,6 +2583,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     </label>
                     <small style="color:#7c89a3;font-size:0.72rem;">tmux: reattaches to a session named after the project, so closing the window only detaches. mosh: the window survives sleep / network changes.</small>
                 </div>
+
+                <details class="adv">
+                    <summary>Advanced (mini session, move setup)</summary>
+                    <div class="form-group">
+                        <label>tmux session name on the mini</label>
+                        <input type="text" id="project-tmux-session" placeholder="(derived from the name)">
+                    </div>
+                    <div class="form-group">
+                        <label>Setup command after a move</label>
+                        <input type="text" id="project-setup" placeholder="e.g. npm ci">
+                    </div>
+                    <div class="form-group">
+                        <label>Extra gitignored files to copy on move</label>
+                        <input type="text" id="project-sync-extra" placeholder="e.g. .env, config/local.json">
+                    </div>
+                </details>
 
                 <div class="form-group">
                     <label>Background Color</label>
@@ -1968,64 +2640,117 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             renderCards();
         }
 
-        function renderCards() {
-            const container = document.getElementById('cards');
-            console.log('renderCards called, projects:', projects, 'container:', container);
+        // ---- Launcher: areas, homes (laptop / mini), live mini sessions ----
+        const AREAS = [['hooktheory','Hooktheory'], ['euvt','EUVT'], ['cxro','CXRO'],
+                       ['personal','Personal'], ['system','System']];
+        const HOST_NAME = { local: 'laptop', mini: 'mini' };
+        let launcherFilter = localStorage.getItem('launcherFilter') || 'all';
+        let miniInfo = null;
 
-            if (!container) {
-                console.error('Cards container not found!');
-                return;
-            }
+        function isGenericRemote(p) { const s = (p.ssh || '').trim(); return !!s && s !== 'rm-mini'; }
+        function homeOf(p) {
+            if (isGenericRemote(p)) return 'remote';
+            if (p.home === 'local' || p.home === 'mini') return p.home;
+            return (p.ssh || '').trim() === 'rm-mini' ? 'mini' : 'local';
+        }
+        function hostsOf(p) {
+            if (isGenericRemote(p)) return [];
+            const h = (p.hosts || []).filter(x => x === 'local' || x === 'mini');
+            return h.length ? h : ['local', 'mini'];
+        }
+        function otherHostOf(p) {
+            const hosts = hostsOf(p);
+            if (hosts.length < 2) return null;
+            return homeOf(p) === 'mini' ? 'local' : 'mini';
+        }
+        function areaOf(p) { return AREAS.some(a => a[0] === p.area) ? p.area : 'personal'; }
+        function passesFilter(p) { return launcherFilter === 'all' || homeOf(p) === launcherFilter; }
 
-            if (!projects || projects.length === 0) {
-                container.innerHTML = `
-                    <div class="card add-card" onclick="openAddModal()">
-                        <div class="card-icon">+</div>
-                        <div class="card-name">Add Project</div>
-                    </div>
-                `;
-                return;
-            }
+        function setLauncherFilter(f) {
+            launcherFilter = f;
+            localStorage.setItem('launcherFilter', f);
+            renderCards();
+        }
 
-            container.innerHTML = projects.map((p, i) => `
-                <div class="card project-card" draggable="true" data-index="${i}" title="Click to launch · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
+        function projectCardHtml(p, i) {
+            const home = homeOf(p);
+            const other = otherHostOf(p);
+            const loc = home === 'remote'
+                ? `<span class="card-loc" title="ssh ${escapeHtml(p.ssh)}">🌐 ${escapeHtml(p.ssh)}</span>`
+                : `<span class="card-loc" title="lives on the ${HOST_NAME[home]}">${home === 'mini' ? '🖥 mini' : '💻 local'}</span>`;
+            const live = home === 'mini'
+                ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking the mini…"></span>` : '';
+            const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none">⚠️</span>` : '';
+            const alt = other
+                ? `<button class="card-alt" draggable="false" onclick="event.stopPropagation(); launch(${i}, '${other}')" title="launch on the ${HOST_NAME[other]} instead">open on ${HOST_NAME[other]}</button>` : '';
+            const path = home === 'remote' ? 'SSH: ' + escapeHtml(p.ssh) : escapeHtml(truncatePath(p.directory || ''));
+            return `
+                <div class="card project-card${passesFilter(p) ? '' : ' filtered'}" draggable="true" data-index="${i}" data-area="${areaOf(p)}" title="Click to launch on the ${HOST_NAME[home] || 'remote host'} · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
                     <button class="card-info" title="Project info & history" onclick="event.stopPropagation(); openInfo(${i})">ℹ️</button>
                     <button class="card-edit" onclick="event.stopPropagation(); openEditModal(${i})">Edit</button>
                     <div class="card-icon">${p.icon || '📁'}</div>
                     <div class="card-name">${escapeHtml(p.name)}</div>
-                    <div class="card-path">${p.ssh ? 'SSH: ' + escapeHtml(p.ssh) : escapeHtml(truncatePath(p.directory || ''))}</div>
-                </div>
-            `).join('') + `
-                <div class="card add-card" onclick="openAddModal()">
+                    <div class="card-path">${path}</div>
+                    ${alt}
+                    <div class="card-status">${live}${warn}</div>
+                    ${loc}
+                </div>`;
+        }
+
+        function renderCards() {
+            const container = document.getElementById('cards');
+            if (!container) return;
+            document.querySelectorAll('#launcher-filter button').forEach(b =>
+                b.classList.toggle('active', b.dataset.f === launcherFilter));
+            const addCard = `
+                <div class="cards"><div class="card add-card" onclick="openAddModal()">
                     <div class="card-icon">+</div>
                     <div class="card-name">Add Project</div>
-                </div>
-            `;
+                </div></div>`;
+            if (!projects || projects.length === 0) {
+                container.innerHTML = addCard;
+                return;
+            }
+            container.innerHTML = AREAS.map(([key, label]) => {
+                const items = projects.map((p, i) => [p, i]).filter(([p]) => areaOf(p) === key);
+                const shown = items.filter(([p]) => passesFilter(p)).length;
+                return `
+                <section class="area-section${shown ? '' : ' empty'}" data-area="${key}">
+                    <div class="area-head">${label}<span class="n">${shown}</span></div>
+                    <div class="cards" data-area="${key}">${items.map(([p, i]) => projectCardHtml(p, i)).join('')}</div>
+                </section>`;
+            }).join('') + addCard;
             wireProjectDrag(container);
+            applyMiniInfo();
         }
 
         // Drag a project card onto another to move it before/after that card
-        // (by which half of the target the pointer is over). The new order is
-        // saved to the config immediately, so it sticks across restarts.
+        // (by which half of the target the pointer is over), or onto an area
+        // section's empty space to append it there. Dropping into another
+        // section changes the project's area. Saved to the config immediately.
         let dragFrom = null;
         function wireProjectDrag(container) {
-            const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after')
-                .forEach(el => el.classList.remove('drop-before', 'drop-after'));
+            const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after, .drop-zone')
+                .forEach(el => el.classList.remove('drop-before', 'drop-after', 'drop-zone'));
+            const finish = async () => { renderCards(); await saveProjects(); };
             container.querySelectorAll('.project-card').forEach(card => {
                 card.addEventListener('dragstart', e => {
                     dragFrom = parseInt(card.dataset.index);
                     card.classList.add('dragging');
+                    document.body.classList.add('proj-dragging');
                     e.dataTransfer.effectAllowed = 'move';
                     e.dataTransfer.setData('text/plain', String(dragFrom));
                 });
                 card.addEventListener('dragend', () => {
                     card.classList.remove('dragging');
+                    document.body.classList.remove('proj-dragging');
                     clearMarks();
                     dragFrom = null;
                 });
                 card.addEventListener('dragover', e => {
                     if (dragFrom === null) return;
                     e.preventDefault();
+                    e.stopPropagation();
                     e.dataTransfer.dropEffect = 'move';
                     const r = card.getBoundingClientRect();
                     const after = (e.clientX - r.left) > r.width / 2;
@@ -2035,23 +2760,96 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 });
                 card.addEventListener('drop', async e => {
                     e.preventDefault();
+                    e.stopPropagation();
                     if (dragFrom === null) return;
                     const to = parseInt(card.dataset.index);
                     const r = card.getBoundingClientRect();
                     const after = (e.clientX - r.left) > r.width / 2;
                     const from = dragFrom;
                     dragFrom = null;
+                    document.body.classList.remove('proj-dragging');
                     clearMarks();
                     if (to === from) return;
+                    const area = card.dataset.area;
                     const [moved] = projects.splice(from, 1);
                     let insertAt = to + (after ? 1 : 0);
                     if (from < insertAt) insertAt -= 1;   // indices shifted by the removal
                     projects.splice(insertAt, 0, moved);
-                    renderCards();
-                    await saveProjects();
+                    if (area && areaOf(moved) !== area) moved.area = area;
+                    await finish();
+                });
+            });
+            // Dropping on a section's empty space: append to that area.
+            container.querySelectorAll('.cards[data-area]').forEach(grid => {
+                grid.addEventListener('dragover', e => {
+                    if (dragFrom === null) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    clearMarks();
+                    grid.classList.add('drop-zone');
+                });
+                grid.addEventListener('dragleave', e => {
+                    if (!grid.contains(e.relatedTarget)) grid.classList.remove('drop-zone');
+                });
+                grid.addEventListener('drop', async e => {
+                    e.preventDefault();
+                    if (dragFrom === null) return;
+                    const area = grid.dataset.area;
+                    const from = dragFrom;
+                    dragFrom = null;
+                    document.body.classList.remove('proj-dragging');
+                    clearMarks();
+                    const [moved] = projects.splice(from, 1);
+                    moved.area = area;
+                    let last = -1;
+                    projects.forEach((p, i) => { if (areaOf(p) === area) last = i; });
+                    projects.splice(last >= 0 ? last + 1 : projects.length, 0, moved);
+                    await finish();
                 });
             });
         }
+
+        // Live mini state: dots on mini-home cards + ⚠️ when the non-home copy
+        // of a two-host project has uncommitted changes. Patches the DOM in
+        // place (no re-render) so hover/drag aren't disturbed.
+        function applyMiniInfo() {
+            const d = miniInfo;
+            const st = document.getElementById('mini-status');
+            if (st) {
+                if (!d || d.pending) st.textContent = 'mini: checking…';
+                else if (!d.reachable) st.textContent = 'mini: unreachable';
+                else st.textContent = `mini: ${Object.keys(d.sessions || {}).length} tmux session(s)`;
+            }
+            document.querySelectorAll('#cards [data-live]').forEach(el => {
+                const name = el.dataset.live;
+                if (!d || d.pending) { el.className = 'card-live unknown'; el.title = 'checking the mini…'; return; }
+                if (!d.reachable) { el.className = 'card-live unknown'; el.title = 'mini unreachable'; return; }
+                const s = (d.projects || {})[name];
+                if (s && s.live) {
+                    el.className = 'card-live on';
+                    el.title = `tmux ${s.session} is running · ${s.attached} client(s) attached · ` +
+                               (s.claude ? 'claude running' : 'no claude');
+                } else {
+                    el.className = 'card-live';
+                    el.title = `tmux ${s ? s.session : ''} not running on the mini`;
+                }
+            });
+            document.querySelectorAll('#cards [data-warn]').forEach(el => {
+                const w = d && (d.dirty || {})[el.dataset.warn];
+                el.style.display = w ? '' : 'none';
+                if (w) el.title = `the ${HOST_NAME[w.host]} copy has ${w.files} uncommitted change(s)`;
+            });
+        }
+
+        async function pollMini() {
+            try { miniInfo = await (await fetch('/api/mini/sessions')).json(); }
+            catch (e) { miniInfo = { reachable: false }; }
+            applyMiniInfo();
+        }
+        setInterval(() => {
+            const v = document.getElementById('view-launcher');
+            if (v && v.style.display !== 'none' && !document.hidden) pollMini();
+        }, 15000);
 
         function truncatePath(path) {
             if (path.length > 35) return '...' + path.slice(-32);
@@ -2078,23 +2876,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         'width=920,height=1040,menubar=no,toolbar=no,location=no');
         }
 
-        async function launch(index) {
+        // The server resolves how to launch (laptop dir / mini mosh+tmux /
+        // generic ssh) from the saved config; host defaults to the home.
+        async function launch(index, host) {
             const p = projects[index];
-            await fetch('/api/launch', {
+            if (!p) return;
+            const res = await fetch('/api/launch', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    directory: p.directory,
-                    background: p.background,
-                    foreground: p.foreground || '#ffffff',
-                    ssh: p.ssh || null,
-                    title: p.name || null,
-                    command: p.command || null,
-                    tmux: !!p.tmux,
-                    transport: p.transport || 'ssh',
-                    mosh_server: p.mosh_server || null
-                })
+                body: JSON.stringify({ name: p.name, host: host || null })
             });
+            if (!res.ok) {
+                const r = await res.json().catch(() => ({}));
+                alert('Launch failed: ' + (r.error || res.status));
+            }
+            if (homeOf(p) === 'mini' || host === 'mini') setTimeout(pollMini, 4000);
         }
 
         function openAddModal() {
@@ -2106,6 +2902,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-ssh').value = '';
             document.getElementById('project-tmux').checked = false;
             document.getElementById('project-mosh').checked = false;
+            setExtraFields({ area: 'personal', home: 'local' }, false);
             document.getElementById('project-bg').value = '#1a1a2e';
             document.getElementById('project-bg-picker').value = '#1a1a2e';
             document.getElementById('project-fg').value = '#ffffff';
@@ -2124,12 +2921,91 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-ssh').value = p.ssh || '';
             document.getElementById('project-tmux').checked = !!p.tmux;
             document.getElementById('project-mosh').checked = p.transport === 'mosh';
+            setExtraFields(p, true);
             document.getElementById('project-bg').value = p.background;
             document.getElementById('project-bg-picker').value = p.background;
             document.getElementById('project-fg').value = p.foreground || '#ffffff';
             document.getElementById('project-fg-picker').value = p.foreground || '#ffffff';
             document.getElementById('delete-btn').style.display = 'block';
             document.getElementById('modal').classList.add('active');
+        }
+
+        function setExtraFields(p, editing) {
+            document.getElementById('project-area').value = areaOf(p);
+            const home = homeOf(p);
+            document.getElementById('project-home').value = home === 'mini' ? 'mini' : 'local';
+            document.getElementById('project-tmux-session').value = p.tmux_session || '';
+            document.getElementById('project-setup').value = p.setup || '';
+            document.getElementById('project-sync-extra').value = (p.sync_extra || []).join(', ');
+            const other = editing ? otherHostOf(p) : null;
+            document.getElementById('move-group').style.display = other ? '' : 'none';
+            document.getElementById('move-panel').style.display = 'none';
+            document.getElementById('move-log').innerHTML = '';
+            if (other) {
+                document.getElementById('move-btn').textContent = `Move to ${HOST_NAME[other]}…`;
+                document.getElementById('move-go').textContent = `Move to ${HOST_NAME[other]}`;
+                document.getElementById('move-desc').textContent =
+                    `Brings the ${HOST_NAME[other]} copy up to date (git clone/pull, or rsync if not a git repo), ` +
+                    `copies extra files, runs setup, syncs Claude memory, then makes the ${HOST_NAME[other]} its home. ` +
+                    `Refuses if the ${HOST_NAME[home]} copy has uncommitted or unpushed work.`;
+            }
+        }
+
+        function toggleMovePanel() {
+            const el = document.getElementById('move-panel');
+            el.style.display = el.style.display === 'none' ? '' : 'none';
+        }
+
+        function renderMoveLog(r) {
+            const lines = (r.log || []).map(st => {
+                const list = (title, items) => items && items.length
+                    ? `<details open><summary>${title} (${items.length})</summary>${items.map(escapeHtml).join('<br>')}</details>` : '';
+                return `<div class="ms${st.ok ? '' : ' bad'}">${st.ok ? '✓' : '✗'} <b>${escapeHtml(st.step)}</b>` +
+                       (st.detail ? ' — ' + escapeHtml(st.detail) : '') + '</div>' +
+                       list('files', st.files) + list('commits', st.commits);
+            });
+            const head = r.dry_run
+                ? (r.ok ? '<div class="ms"><b>Dry run OK</b>: nothing was changed.</div>' : '<div class="ms bad"><b>Dry run: move would be refused.</b></div>')
+                : (r.ok ? '<div class="ms"><b>Moved.</b></div>' : '<div class="ms bad"><b>Move stopped.</b></div>');
+            document.getElementById('move-log').innerHTML = head + lines.join('');
+        }
+
+        async function runMove(dry) {
+            const idx = parseInt(document.getElementById('edit-index').value);
+            const p = projects[idx];
+            const to = p && otherHostOf(p);
+            if (!to) return;
+            if (!dry && !confirm(`Move "${p.name}" to the ${HOST_NAME[to]}?`)) return;
+            const btns = ['move-dry', 'move-go'].map(id => document.getElementById(id));
+            btns.forEach(b => b.disabled = true);
+            document.getElementById('move-log').innerHTML = `<div class="ms">${dry ? 'Checking' : 'Moving'}… (this can take a while)</div>`;
+            try {
+                const res = await fetch('/api/move', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: p.name, to, dry_run: dry })
+                });
+                const r = await res.json();
+                renderMoveLog(r);
+                if (!dry && (r.log || []).some(st => st.step === 'set home')) {
+                    await loadProjects();
+                    const np = projects.findIndex(x => x.name === p.name);
+                    if (np >= 0) {
+                        document.getElementById('edit-index').value = np;
+                        document.getElementById('project-home').value = homeOf(projects[np]) === 'mini' ? 'mini' : 'local';
+                        const other = otherHostOf(projects[np]);
+                        if (other) {
+                            document.getElementById('move-btn').textContent = `Move to ${HOST_NAME[other]}…`;
+                            document.getElementById('move-go').textContent = `Move to ${HOST_NAME[other]}`;
+                        }
+                    }
+                    pollMini();
+                }
+            } catch (e) {
+                document.getElementById('move-log').innerHTML = `<div class="ms bad">✗ request failed: ${escapeHtml(String(e))}</div>`;
+            } finally {
+                btns.forEach(b => b.disabled = false);
+            }
         }
 
         function closeModal() {
@@ -2159,7 +3035,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById('project-form').addEventListener('submit', async (e) => {
             e.preventDefault();
 
-            const ssh = document.getElementById('project-ssh').value.trim();
+            let ssh = document.getElementById('project-ssh').value.trim();
+            let home = document.getElementById('project-home').value;
+            if (ssh === 'rm-mini') { ssh = ''; home = 'mini'; }   // the mini is a home, not a generic ssh
             const directory = document.getElementById('project-directory').value.trim();
 
             if (!ssh && !directory) {
@@ -2179,8 +3057,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 tmux: document.getElementById('project-tmux').checked,
                 transport: document.getElementById('project-mosh').checked ? 'mosh' : 'ssh',
                 background: document.getElementById('project-bg').value,
-                foreground: document.getElementById('project-fg').value || '#ffffff'
+                foreground: document.getElementById('project-fg').value || '#ffffff',
+                area: document.getElementById('project-area').value,
+                home: home
             };
+            const opt = (key, val) => { if (val) project[key] = val; else delete project[key]; };
+            opt('tmux_session', document.getElementById('project-tmux-session').value.trim());
+            opt('setup', document.getElementById('project-setup').value.trim());
+            const extra = document.getElementById('project-sync-extra').value.split(',').map(x => x.trim()).filter(Boolean);
+            opt('sync_extra', extra.length ? extra : null);
 
             if (index >= 0) {
                 projects[index] = project;
@@ -2236,6 +3121,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 document.getElementById('tab-' + v).classList.toggle('active', v === name);
             }
             if (name === 'status' && !storybookLoaded) loadStorybook();
+            if (name === 'launcher') pollMini();
         }
 
         // ---- Storybook (git-history timeline) ----
@@ -3514,13 +4400,7 @@ PROJECT_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 await fetch('/api/launch', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        directory: project.directory,
-                        background: project.background,
-                        foreground: project.foreground || '#ffffff',
-                        ssh: project.ssh || null,
-                        title: project.name || null
-                    })
+                    body: JSON.stringify({ name: project.name })
                 });
                 btn.textContent = '✓ Launched';
             } catch (e) {
@@ -3704,6 +4584,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_response(json.dumps(load_status()), "application/json")
         elif self.path == "/api/live":
             self._send_response(json.dumps(cockpit_live()), "application/json")
+        elif route == "/api/mini/sessions":
+            self._send_response(json.dumps(mini_sessions()), "application/json")
         elif self.path == "/api/usage":
             self._send_response(json.dumps(account_usage()), "application/json")
         elif self.path == "/api/usage/codex":
@@ -3755,6 +4637,28 @@ class Handler(BaseHTTPRequestHandler):
             save_config(projects)
             self._send_response('{"ok":true}', "application/json")
 
+        elif self.path == "/api/launch" and "name" in json.loads(body or "{}"):
+            # Launcher cards send {name, host?}; the server resolves where and
+            # how (laptop dir / mini mosh+tmux / generic ssh) from the config.
+            data = json.loads(body)
+            p = find_project(data.get("name"))
+            try:
+                if not p:
+                    raise ValueError(f"no project named {data.get('name')!r}")
+                kw = resolve_launch(p, data.get("host") or None)
+                self._send_response(json.dumps({"ok": launch_ghostty(**kw)}),
+                                    "application/json")
+            except ValueError as e:
+                self._send_response(json.dumps({"ok": False, "error": str(e)}),
+                                    "application/json", status=400)
+
+        elif self.path == "/api/move":
+            data = json.loads(body or "{}")
+            res = move_project(data.get("name", ""), data.get("to", ""),
+                               dry_run=bool(data.get("dry_run", True)),
+                               skip_memory_sync=bool(data.get("skip_memory_sync")))
+            self._send_response(json.dumps(res), "application/json")
+
         elif self.path == "/api/launch":
             data = json.loads(body)
             success = launch_ghostty(
@@ -3800,6 +4704,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     start_cockpit_tunnels()
+    start_mini_poller()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"
     print(f"Ghostty Launcher running at {url}")
