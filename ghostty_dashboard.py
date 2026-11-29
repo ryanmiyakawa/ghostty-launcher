@@ -12,6 +12,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -1233,6 +1234,7 @@ if top=$(git rev-parse --show-toplevel 2>/dev/null); then
   b=$(git symbolic-ref --short -q HEAD)
   echo "BRANCH $b"
   echo "HEAD $(git rev-parse --short HEAD 2>/dev/null)"
+  echo "FULL $(git rev-parse HEAD 2>/dev/null)"
   r=$(git config "branch.$b.remote" 2>/dev/null); [ -z "$r" ] && r=origin
   echo "REMOTE $(git remote get-url "$r" 2>/dev/null)"
   git status --porcelain 2>/dev/null | sed 's/^/DIRTY /'
@@ -1251,7 +1253,7 @@ def _preflight(host, path, extras=()):
                    for i, e in enumerate(extras))
     rc, out = _run_on(host, _PREFLIGHT.format(q=shlex.quote(path), extras=ex), timeout=40)
     info = {"ok": rc == 0 and "PREFLIGHT-END" in out, "state": None, "branch": "",
-            "head": "", "remote": "", "upstream": None, "dirty": [], "ahead": [],
+            "head": "", "full": "", "remote": "", "upstream": None, "dirty": [], "ahead": [],
             "extras": [], "top": "", "raw": ""}
     if not info["ok"]:
         info["raw"] = _redact(out.strip())[-800:]
@@ -1264,6 +1266,8 @@ def _preflight(host, path, extras=()):
             info["branch"] = v
         elif k == "HEAD":
             info["head"] = v
+        elif k == "FULL":
+            info["full"] = v.strip()
         elif k == "REMOTE":
             info["remote"] = v.strip()
         elif k == "DIRTY":
@@ -1301,202 +1305,479 @@ def _ensure_memory_unignored(key, path=CLAUDE_GITIGNORE):
     return "added"
 
 
-def _rsync(src_host, dst_host, src, dst, timeout=900):
-    """rsync -a src -> dst between the laptop and the mini (one side local)."""
+def _rsync(src_host, dst_host, src, dst, timeout=900, args=()):
+    """rsync -a src -> dst between the laptop and the mini (one side local).
+    `args` adds options (e.g. -n -i, --from0 --files-from=…)."""
     def spec(host, pth):
         # Plain rsync: remote paths go through the remote shell, so quote them.
         return f"{MINI_SSH}:{shlex.quote(pth)}" if host == "mini" else pth
-    return _run(["rsync", "-a", "--exclude", ".DS_Store", "-e", "ssh " + " ".join(SSH_OPTS),
+    return _run(["rsync", "-a", *args, "--exclude", ".DS_Store",
+                 "-e", "ssh " + " ".join(SSH_OPTS),
                  spec(src_host, src), spec(dst_host, dst)], timeout=timeout)
 
 
-def move_project(name, to, dry_run=True, skip_memory_sync=False):
-    log = []
+# User-facing machine names (internal ids stay "local" / "mini").
+HOST_LABEL = {"local": "Laptop", "mini": "Minerva"}
 
-    def step(title, ok=True, detail="", **extra):
-        e = {"step": title, "ok": ok, "detail": _redact(detail)}
-        e.update(extra)
-        log.append(e)
-        return ok
 
-    def result(ok):
-        return {"ok": ok, "dry_run": dry_run, "name": name, "to": to, "log": log}
+def _sync_extras(p):
+    """Validated relative `sync_extra` paths of project `p`."""
+    return [e.strip().strip("/") for e in (p.get("sync_extra") or [])
+            if isinstance(e, str) and e.strip() and ".." not in e.split("/")
+            and not e.strip().startswith("/")]
 
-    p = find_project(name)
-    if not p:
-        step("find project", False, f"no project named {name!r}")
-        return result(False)
-    if _is_generic_remote(p):
-        step("check project", False, "generic ssh projects can't be moved")
-        return result(False)
-    if to not in HOSTS:
-        step("check destination", False, f"unknown destination {to!r}")
-        return result(False)
-    src = project_home(p)
-    if src == to:
-        step("check destination", False, f"{name} already lives on {to}")
-        return result(False)
-    if to not in project_hosts(p):
-        step("check destination", False, f"{name} is restricted to {project_hosts(p)}")
-        return result(False)
+
+def _safe_rel(path):
+    """A relative worktree path that's safe to copy / delete (never .git)."""
+    if not path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    return ".." not in parts and ".git" not in parts
+
+
+# Working-tree changes of a git copy, NUL-separated: T<path> = copy (modified,
+# staged or untracked-not-ignored, still present), D<path> = deleted.
+_WT_CHANGES = r'''
+cd {q} || exit 3
+{{ git ls-files -m -o --exclude-standard -z
+   git diff --cached --name-only --no-renames -z HEAD 2>/dev/null
+   git ls-files -d -z; }} | while IFS= read -r -d '' f; do
+  if [ -e "$f" ] || [ -L "$f" ]; then printf 'T%s\0' "$f"; else printf 'D%s\0' "$f"; fi
+done
+echo WT-END
+'''
+
+
+def _worktree_changes(host, path):
+    """(ok, [paths to copy], [paths deleted]) for the git copy at `path`."""
+    rc, out = _run_on(host, _WT_CHANGES.format(q=shlex.quote(path)), timeout=120)
+    if rc != 0 or "WT-END" not in out:
+        return False, [], []
+    body = out[:out.rfind("WT-END")]
+    copy, gone = [], []
+    for rec in body.split("\0"):
+        if len(rec) < 2 or rec[0] not in "TD":
+            continue
+        kind, f = rec[0], rec[1:]
+        if not _safe_rel(f):
+            continue
+        target = copy if kind == "T" else gone
+        if f not in target:
+            target.append(f)
+    gone = [f for f in gone if f not in copy]
+    return True, copy, gone
+
+
+def _rsync_items(out):
+    """Meaningful --itemize-changes lines (drop dir-only attribute updates)."""
+    items = []
+    for line in out.splitlines():
+        line = line.rstrip()
+        if not line or line.startswith(".d") or line.startswith("cd+++++++ ./"):
+            continue
+        if re.match(r"^[<>ch.*][fdLDS][^ ]* ", line) or line.startswith("*deleting"):
+            items.append(line)
+    return items
+
+
+def _git_head(host, path):
+    rc, out = _run_on(host, f"cd {shlex.quote(path)} && git rev-parse HEAD")
+    sha = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+    return sha if re.fullmatch(r"[0-9a-f]{7,64}", sha) else ""
+
+
+def _transfer(p, src, to, step, plan, *, dry_run, include_uncommitted=False,
+              allow_checkout=False):
+    """Bring the `to` copy of project `p` up to date from the `src` copy.
+
+    Shared by sync (this alone) and move (this + setup + memory + set home).
+    Git repos: committed state via clone / pull --ff-only; with
+    include_uncommitted also the source's working-tree changes (same branch
+    and HEAD required, clean destination). Plain folders: rsync, no deletes.
+    Logs through `step`, fills `plan`; returns True when everything worked
+    (or, for a dry run, would be attempted)."""
     path = project_path(p)
-    if path == HOME_DIR or path == "/":
-        step("check path", False, f"refusing to move the whole directory {path}")
-        return result(False)
-    extras = [e.strip().strip("/") for e in (p.get("sync_extra") or [])
-              if isinstance(e, str) and e.strip() and ".." not in e.split("/")
-              and not e.strip().startswith("/")]
-    label = {"local": "laptop", "mini": "mini"}
+    extras = _sync_extras(p)
+    S, D = HOST_LABEL[src], HOST_LABEL[to]
+    q = shlex.quote(path)
+    plan.update({"from": src, "to": to, "path": path})
 
-    if not _move_lock.acquire(blocking=False):
-        step("lock", False, "another move is already running")
-        return result(False)
-    try:
-        # 1. Preflight the source copy.
-        pre = _preflight(src, path, extras)
-        if not pre["ok"]:
-            step(f"preflight {label[src]}", False, "could not inspect source: " + pre["raw"])
-            return result(False)
-        st = pre["state"]
-        if st == "missing":
-            step(f"preflight {label[src]}", False, f"{path} does not exist on the {label[src]}")
-            return result(False)
-        if st == "subdir":
-            step(f"preflight {label[src]}", False,
-                 f"{path} is inside the git repo {pre['top']}; move that repo instead")
-            return result(False)
-        if st == "unreadable":
-            step(f"preflight {label[src]}", False, f"can't cd into {path}")
-            return result(False)
-        is_git = st == "git"
-        if is_git:
-            problems = []
+    # 1. The source copy.
+    pre = _preflight(src, path, extras)
+    if not pre["ok"]:
+        return step(f"check {S} copy", False, "could not inspect it: " + pre["raw"])
+    st = pre["state"]
+    if st == "missing":
+        return step(f"check {S} copy", False, f"{path} does not exist on {S}")
+    if st == "subdir":
+        return step(f"check {S} copy", False,
+                    f"{path} is inside the git repo {pre['top']}; sync that repo instead")
+    if st == "unreadable":
+        return step(f"check {S} copy", False, f"can't cd into {path}")
+    is_git = st == "git"
+    pushed = is_git and pre["upstream"] is not None and not pre["ahead"]
+    uncommitted = is_git and include_uncommitted
+    plan["kind"] = ("git+uncommitted" if uncommitted else "git") if is_git else "folder"
+    if is_git:
+        plan.update(branch=pre["branch"], source_head=pre["head"])
+        problems = []
+        if not pre["branch"]:
+            problems.append("detached HEAD")
+        if not uncommitted:
             if pre["dirty"]:
-                problems.append(f"{len(pre['dirty'])} uncommitted change(s)")
-            if not pre["branch"]:
-                problems.append("detached HEAD")
+                problems.append(f"{len(pre['dirty'])} uncommitted change(s): commit and "
+                                "push them" + ("" if allow_checkout else
+                                               ", or tick \"Include uncommitted changes\""))
             if pre["upstream"] is None:
-                problems.append("current branch has no upstream")
+                problems.append(f"branch {pre['branch'] or '?'} has no upstream")
             if pre["ahead"]:
-                problems.append(f"{len(pre['ahead'])} unpushed commit(s)")
+                problems.append(f"{len(pre['ahead'])} unpushed commit(s): push them first")
             if not pre["remote"]:
                 problems.append("no git remote")
-            if problems:
-                step(f"preflight {label[src]}", False, "; ".join(problems),
-                     files=pre["dirty"][:200], commits=pre["ahead"][:100])
-                return result(False)
-            step(f"preflight {label[src]}", True,
+        if problems:
+            return step(f"check {S} copy", False, "; ".join(problems),
+                        files=pre["dirty"][:200], commits=pre["ahead"][:100])
+        if uncommitted:
+            step(f"check {S} copy", True,
+                 f"git, branch {pre['branch']} @ {pre['head']}, "
+                 f"{len(pre['dirty'])} uncommitted change(s)"
+                 + ("" if pushed else (f", {len(pre['ahead'])} unpushed commit(s)"
+                                       if pre["ahead"] else ", no upstream")),
+                 commits=pre["ahead"][:100])
+        else:
+            step(f"check {S} copy", True,
                  f"git repo clean, branch {pre['branch']} @ {pre['head']} "
                  f"pushed to {pre['upstream']}")
-        else:
-            step(f"preflight {label[src]}", True, "not a git repo: will rsync the folder")
-        if extras:
-            missing = [e for e in extras if e not in pre["extras"]]
-            step("extra files", True,
-                 f"will copy: {', '.join(pre['extras']) or 'none'}"
-                 + (f"; not present: {', '.join(missing)}" if missing else ""))
+    else:
+        step(f"check {S} copy", True, "not a git repo: will rsync the folder (no deletes)"
+             + ("; \"include uncommitted\" doesn't apply" if include_uncommitted else ""))
+    if extras:
+        missing = [e for e in extras if e not in pre["extras"]]
+        step("extra files", True,
+             f"will copy: {', '.join(pre['extras']) or 'none'}"
+             + (f"; not present: {', '.join(missing)}" if missing else ""))
+        plan["extras"] = pre["extras"]
 
+    # 2. The destination copy (read-only so far).
+    dst = _preflight(to, path)
+    if not dst["ok"]:
+        return step(f"check {D} copy", False, "could not inspect it: " + dst["raw"])
+    dstate = dst["state"]
+    plan["dest_state"] = dstate
+    action = None
+    if is_git:
+        if dstate == "missing":
+            if not (pushed and pre["remote"]):
+                return step(f"check {D} copy", False,
+                            f"{path} doesn't exist on {D} and the {S} copy isn't pushed "
+                            "(unpushed commits or no upstream): push first, then sync")
+            action = "clone"
+            plan_txt = f"missing: will git clone branch {pre['branch']}"
+        elif dstate == "git":
+            plan["dest_head"] = dst["head"]
+            if dst["dirty"]:
+                return step(f"check {D} copy", False,
+                            f"the {D} copy has {len(dst['dirty'])} uncommitted change(s); "
+                            f"commit or stash them on {D} first (or sync {D} → {S})",
+                            files=dst["dirty"][:200])
+            if dst["branch"] != pre["branch"]:
+                if not allow_checkout:
+                    return step(f"check {D} copy", False,
+                                f"the {D} copy is on branch "
+                                f"{dst['branch'] or '(detached HEAD)'} but the {S} copy is on "
+                                f"{pre['branch']}; not checking out: switch branches on "
+                                f"{D} yourself first")
+            if dst["ahead"]:
+                return step(f"check {D} copy", False,
+                            f"the {D} copy has {len(dst['ahead'])} unpushed commit(s): push "
+                            f"them from {D} (or sync {D} → {S}) first",
+                            commits=dst["ahead"][:100])
+            if uncommitted:
+                if dst["full"] and dst["full"] == pre["full"]:
+                    action = None
+                    plan_txt = f"clean, same branch and HEAD {dst['head']}"
+                else:
+                    full = pre["full"]
+                    rel = "UNKNOWN"
+                    if full:
+                        rc, out = _run_on(to, (
+                            f"cd {q} && if git cat-file -e {full}^{{commit}} 2>/dev/null; then "
+                            f"if git merge-base --is-ancestor HEAD {full}; then echo BEHIND; "
+                            f"elif git merge-base --is-ancestor {full} HEAD; then echo AHEAD; "
+                            f"else echo DIVERGED; fi; else echo UNKNOWN; fi"))
+                        rel = (out.strip().splitlines() or ["UNKNOWN"])[-1]
+                    if rel in ("AHEAD", "DIVERGED") or not pushed:
+                        why = {"AHEAD": f"the {D} copy is at a newer commit ({dst['head']}) "
+                                        f"than the {S} copy ({pre['head']}): pull on {S} "
+                                        "first, or sync the other way",
+                               "DIVERGED": f"the copies are on different commits ({S} "
+                                           f"{pre['head']}, {D} {dst['head']}) that have "
+                                           "diverged: reconcile them with git first"
+                               }.get(rel, f"the copies are on different commits ({S} "
+                                          f"{pre['head']}, {D} {dst['head']}) and the {S} "
+                                          "copy isn't pushed: push its commits so the "
+                                          f"{D} copy can fast-forward, then sync again")
+                        return step(f"check {D} copy", False, "HEADs differ: " + why)
+                    action = "ff"
+                    plan_txt = (f"clean, same branch, @ {dst['head']}: will fetch and "
+                                f"fast-forward to {pre['head']} first")
+            else:
+                switch = (f"; will check out {pre['branch']} (currently "
+                          f"{dst['branch'] or 'detached HEAD'})"
+                          if dst["branch"] != pre["branch"] else "")
+                action = "pull"
+                plan_txt = (f"clean clone @ {dst['head']}{switch}; will git pull --ff-only")
+        else:
+            return step(f"check {D} copy", False,
+                        f"{path} exists on {D} but is not a git repo ({dstate})")
+    else:
+        if dstate == "git":
+            return step(f"check {D} copy", False,
+                        f"{path} on {D} is a git repo but the {S} copy isn't")
+        plan_txt = ("missing: will create it and rsync" if dstate == "missing"
+                    else "exists: will rsync over it (no deletes)")
+    step(f"check {D} copy", True, plan_txt)
+    plan["git_action"] = action
+
+    # 3. What would be copied.
+    copy, gone = [], []
+    if uncommitted:
+        ok, copy, gone = _worktree_changes(src, path)
+        if not ok:
+            return step("list uncommitted changes", False, f"couldn't list them on {S}")
+        plan.update(copy=copy, delete=gone)
+        step("uncommitted changes", True,
+             (f"{len(copy)} modified/untracked file(s) to copy, {len(gone)} deletion(s)"
+              if copy or gone else f"the {S} copy has none: only the commits sync"),
+             files=copy[:500], deleted=gone[:500])
+    if not is_git and dry_run:
+        args = ["-n", "-i"]
+        rc, out = _rsync(src, to, path + "/", path + "/", args=args, timeout=300)
+        if rc != 0 and dstate != "missing":
+            return step("rsync dry run", False, out.strip()[-1500:])
+        items = _rsync_items(out) if rc == 0 else []
+        plan["items"] = items
+        step("would copy", True,
+             (f"{len(items)} change(s)" if items else "nothing: already up to date")
+                 if rc == 0 else "everything (new folder)", items=items[:1000])
+
+    if dry_run:
+        return True
+
+    # 4. Bring the committed state over.
+    if is_git:
+        if action == "clone":
+            parent = shlex.quote(os.path.dirname(path))
+            rc, out = _run_on(to, f"mkdir -p {parent} && git clone -q --branch "
+                                  f"{shlex.quote(pre['branch'])} "
+                                  f"{shlex.quote(pre['remote'])} {q} 2>&1", timeout=900)
+            if not step("git clone", rc == 0, out.strip()[-1500:] or "cloned"):
+                return False
+        elif action == "pull":
+            br = shlex.quote(pre["branch"])
+            checkout = (f"{{ [ \"$(git symbolic-ref --short -q HEAD)\" = {br} ] "
+                        f"|| git checkout -q {br}; }} && " if allow_checkout else "")
+            rc, out = _run_on(to, f"cd {q} && git fetch -q && {checkout}"
+                                  "git pull -q --ff-only 2>&1", timeout=600)
+            if not step("git pull --ff-only", rc == 0, out.strip()[-1500:] or "done"):
+                return False
+        elif action == "ff":
+            full = pre["full"]
+            rc, out = _run_on(to, f"cd {q} && git fetch -q && "
+                                  f"git merge -q --ff-only {full} 2>&1", timeout=600)
+            if not step(f"fast-forward to {pre['head']}", rc == 0 and bool(full),
+                        out.strip()[-1500:] or "done"):
+                return False
+        rc, out = _run_on(to, f"cd {q} && git rev-parse --short HEAD")
+        new = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else "?"
+        old = dst.get("head") or "(new clone)"
+        plan["dest_head_after"] = new
+        step(f"{D} HEAD", True,
+             (f"{old} → {new}" if old != new else f"{new} (unchanged)")
+             + ("" if new == pre["head"] else f"; {S} is at {pre['head']}"
+                + ("" if uncommitted else " (it may be behind its upstream)")))
+        if uncommitted:
+            sfull, dfull = _git_head(src, path), _git_head(to, path)
+            if not sfull or sfull != dfull:
+                return step("same HEAD", False,
+                            f"{S} {sfull[:9] or '?'} vs {D} {dfull[:9] or '?'}: refusing to "
+                            "copy uncommitted changes onto a different commit")
+            if copy:
+                lst = tempfile.NamedTemporaryFile("wb", delete=False, suffix=".files")
+                try:
+                    lst.write(b"".join(f.encode("utf-8", "surrogateescape") + b"\0"
+                                       for f in copy))
+                    lst.close()
+                    rc, out = _rsync(src, to, path + "/", path + "/", timeout=900,
+                                     args=["-i", "--from0", f"--files-from={lst.name}"])
+                finally:
+                    try:
+                        os.unlink(lst.name)
+                    except OSError:
+                        pass
+                if not step("copy uncommitted files", rc == 0,
+                            (f"{len(copy)} file(s)" if rc == 0 else out.strip()[-1500:]),
+                            items=_rsync_items(out)[:1000] if rc == 0 else []):
+                    return False
+            if gone:
+                script = f"cd {q} || exit 3\n" + "".join(
+                    f"if git ls-files --error-unmatch -- {shlex.quote(f)} >/dev/null 2>&1; "
+                    f"then rm -f -- {shlex.quote(f)} && echo deleted {shlex.quote(f)}; "
+                    f"fi\n" for f in gone)
+                rc, out = _run_on(to, script, timeout=120)
+                if not step("replicate deletions", rc == 0,
+                            out.strip()[-1500:] or "nothing to delete"):
+                    return False
+            rc, out = _run_on(to, f"cd {q} && git status --short")
+            status = [l for l in out.splitlines() if l.strip()] if rc == 0 else []
+            step(f"git status on {D}", rc == 0,
+                 f"{len(status)} change(s)" if rc == 0 else out.strip()[-800:],
+                 files=status[:500])
+    else:
+        if to == "mini":
+            rc, out = _run_on("mini", f"mkdir -p {q}")
+        else:
+            os.makedirs(path, exist_ok=True)
+            rc, out = 0, ""
+        if not step("create destination", rc == 0, out.strip() or path):
+            return False
+        rc, out = _rsync(src, to, path + "/", path + "/", args=["-i"])
+        items = _rsync_items(out)
+        if not step("rsync folder", rc == 0,
+                    (f"{len(items)} change(s)" if rc == 0 else out.strip()[-1500:]),
+                    items=items[:1000]):
+            return False
+
+    # 5. Extra (gitignored) files.
+    for e in pre["extras"]:
+        sub = os.path.dirname(e)
+        dparent = os.path.join(path, sub) if sub else path
+        if to == "mini":
+            _run_on("mini", f"mkdir -p {shlex.quote(dparent)}")
+        else:
+            os.makedirs(dparent, exist_ok=True)
+        rc, out = _rsync(src, to, os.path.join(path, e), dparent + "/")
+        step(f"copy {e}", rc == 0, out.strip()[-800:] or "copied")
+    return all(e["ok"] for e in step.log)
+
+
+def _refresh_dirty():
+    """Re-poll the mini (and the dirty checks) now so the ⚠️ markers update."""
+    try:
+        _poll_mini_once(True)
+    except Exception as e:
+        print(f"dirty refresh error: {e}")
+    _mini_wake.set()
+
+
+def _logger(log):
+    def step(title, ok=True, detail="", **extra):
+        e = {"step": title, "ok": ok, "detail": _redact(detail)}
+        for k, v in extra.items():
+            if isinstance(v, list):
+                v = [_redact(x) if isinstance(x, str) else x for x in v]
+                if not v:
+                    continue
+            e[k] = v
+        log.append(e)
+        return ok
+    step.log = log
+    return step
+
+
+def _check_pair(p, name, src, to, step):
+    """Common checks for sync / move between the two machines."""
+    if not p:
+        return step("find project", False, f"no project named {name!r}")
+    if _is_generic_remote(p):
+        return step("check project", False, "generic ssh projects can't be synced or moved")
+    if src not in HOSTS or to not in HOSTS or src == to:
+        return step("check direction", False, f"bad direction {src!r} → {to!r}")
+    hosts = project_hosts(p)
+    if src not in hosts or to not in hosts:
+        return step("check direction", False,
+                    f"{name} is restricted to {', '.join(HOST_LABEL[h] for h in hosts)}")
+    path = project_path(p)
+    if path == HOME_DIR or path == "/":
+        return step("check path", False, f"refusing to sync the whole directory {path}")
+    return True
+
+
+def sync_project(name, direction, include_uncommitted=False, dry_run=True):
+    """Bring the other copy of a two-host project up to date (home unchanged)."""
+    log, plan = [], {}
+    step = _logger(log)
+
+    def result(ok):
+        return {"ok": bool(ok), "dry_run": dry_run, "name": name,
+                "direction": direction, "log": log, "plan": plan}
+
+    src, to = {"to_mini": ("local", "mini"), "to_local": ("mini", "local")}.get(
+        direction, (None, None))
+    p = find_project(name)
+    if not _check_pair(p, name, src, to, step):
+        return result(False)
+    if not _move_lock.acquire(blocking=False):
+        step("lock", False, "another sync or move is already running")
+        return result(False)
+    try:
+        ok = _transfer(p, src, to, step, plan, dry_run=dry_run,
+                       include_uncommitted=bool(include_uncommitted))
+        if dry_run and ok:
+            step("dry run", True, "nothing was changed")
+    finally:
+        _move_lock.release()
+    if not dry_run:
+        _refresh_dirty()
+    return result(ok)
+
+
+def move_project(name, to, dry_run=True, skip_memory_sync=False):
+    """Sync the home copy to `to` (committed state only), then run setup,
+    whitelist + sync Claude memory and make `to` the home."""
+    log, plan = [], {}
+    step = _logger(log)
+
+    def result(ok):
+        return {"ok": bool(ok), "dry_run": dry_run, "name": name, "to": to, "log": log,
+                "plan": plan}
+
+    p = find_project(name)
+    src = project_home(p) if p else None
+    if p and src == to:
+        step("check destination", False,
+             f"{name} already lives on {HOST_LABEL.get(to, to)}")
+        return result(False)
+    if not _check_pair(p, name, src, to, step):
+        return result(False)
+    path = project_path(p)
+    D = HOST_LABEL[to]
+
+    if not _move_lock.acquire(blocking=False):
+        step("lock", False, "another sync or move is already running")
+        return result(False)
+    try:
         # Warn if a live session is still sitting in the source copy.
         if src == "mini":
             live = mini_sessions()["projects"].get(name, {})
             if live.get("live"):
-                step("mini tmux session", True,
-                     f"session {live['session']} is still running on the mini "
+                step("Minerva tmux session", True,
+                     f"session {live['session']} is still running on Minerva "
                      f"({'claude running' if live.get('claude') else 'no claude'}); "
                      "it is left alone")
-
-        # 2. Preflight the destination (read-only).
-        dst = _preflight(to, path)
-        if not dst["ok"]:
-            step(f"check {label[to]}", False, "could not inspect destination: " + dst["raw"])
+        # Move keeps its old behaviour of checking out the source's branch.
+        if not _transfer(p, src, to, step, plan, dry_run=dry_run, allow_checkout=True):
             return result(False)
-        dstate = dst["state"]
-        if is_git:
-            if dstate == "missing":
-                plan = f"will git clone into {path}"
-            elif dstate == "git":
-                if dst["dirty"]:
-                    step(f"check {label[to]}", False,
-                         f"destination copy has {len(dst['dirty'])} uncommitted change(s)",
-                         files=dst["dirty"][:200])
-                    return result(False)
-                if dst["ahead"]:
-                    step(f"check {label[to]}", False,
-                         f"destination copy has {len(dst['ahead'])} unpushed commit(s)",
-                         commits=dst["ahead"][:100])
-                    return result(False)
-                switch = (f"; will check out {pre['branch']} (currently "
-                          f"{dst['branch'] or 'detached HEAD'})"
-                          if dst["branch"] != pre["branch"] else "")
-                plan = (f"existing clean clone @ {dst['head']}{switch}; "
-                        "will git pull --ff-only")
-            else:
-                step(f"check {label[to]}", False,
-                     f"{path} exists on the {label[to]} but is not a git repo ({dstate})")
-                return result(False)
-        else:
-            if dstate == "git":
-                step(f"check {label[to]}", False,
-                     f"{path} on the {label[to]} is a git repo but the source isn't")
-                return result(False)
-            plan = ("will create and rsync" if dstate == "missing"
-                    else "exists; will rsync over it (no deletes)")
-        step(f"check {label[to]}", True, plan)
-        if p.get("setup"):
-            step("plan: setup", True, f"will run on {label[to]}: {p['setup']}")
+        q = shlex.quote(path)
         key = claude_memory_key(path)
-        step("plan: claude memory", True, f"will ensure !/projects/{key}/ is synced")
         if dry_run:
-            step("dry run", True, f"would set home → {label[to]}")
+            if p.get("setup"):
+                step("plan: setup", True, f"will run on {D}: {p['setup']}")
+            step("plan: claude memory", True, f"will ensure !/projects/{key}/ is synced")
+            step("dry run", True, f"would set home → {D}")
             return result(True)
 
-        # 3. Bring the destination up to date.
-        q = shlex.quote(path)
-        if is_git:
-            if dstate == "missing":
-                parent = shlex.quote(os.path.dirname(path))
-                rc, out = _run_on(to, f"mkdir -p {parent} && git clone -q --branch "
-                                      f"{shlex.quote(pre['branch'])} "
-                                      f"{shlex.quote(pre['remote'])} {q} 2>&1", timeout=900)
-                if not step("git clone", rc == 0, out.strip()[-1500:] or "cloned"):
-                    return result(False)
-            else:
-                br = shlex.quote(pre["branch"])
-                rc, out = _run_on(to, f"cd {q} && git fetch -q && "
-                                      f"{{ [ \"$(git symbolic-ref --short -q HEAD)\" = {br} ] "
-                                      f"|| git checkout -q {br}; }} && git pull -q --ff-only 2>&1",
-                                  timeout=600)
-                if not step("git pull --ff-only", rc == 0, out.strip()[-1500:] or "up to date"):
-                    return result(False)
-            rc, out = _run_on(to, f"cd {q} && git rev-parse --short HEAD")
-            step("destination HEAD", True,
-                 f"{out.strip()} (source {pre['head']})"
-                 + ("" if out.strip() == pre["head"] else
-                    " differs: source may be behind its upstream"))
-        else:
-            if to == "mini":
-                rc, out = _run_on("mini", f"mkdir -p {q}")
-            else:
-                os.makedirs(path, exist_ok=True)
-                rc, out = 0, ""
-            if not step("create destination", rc == 0, out.strip()):
-                return result(False)
-            rc, out = _rsync(src, to, path + "/", path + "/")
-            if not step("rsync folder", rc == 0, out.strip()[-1500:] or "copied"):
-                return result(False)
-
-        # 4. Extra (gitignored) files.
-        for e in pre["extras"]:
-            sub = os.path.dirname(e)
-            dparent = os.path.join(path, sub) if sub else path
-            if to == "mini":
-                _run_on("mini", f"mkdir -p {shlex.quote(dparent)}")
-            else:
-                os.makedirs(dparent, exist_ok=True)
-            rc, out = _rsync(src, to, os.path.join(path, e), dparent + "/")
-            step(f"copy {e}", rc == 0, out.strip()[-800:] or "copied")
-
-        # 5. Setup command.
+        # Setup command.
         if p.get("setup"):
             rc, out = _run_on(to, f"cd {q} && {p['setup']}", timeout=600)
             if rc == 124:
@@ -1505,7 +1786,7 @@ def move_project(name, to, dry_run=True, skip_memory_sync=False):
             else:
                 step("setup", rc == 0, out.strip()[-2000:] or "done")
 
-        # 6. Claude memory sync.
+        # Claude memory sync.
         if skip_memory_sync:
             step("claude memory", True, "skipped (skip_memory_sync)")
         else:
@@ -1515,11 +1796,11 @@ def move_project(name, to, dry_run=True, skip_memory_sync=False):
             except OSError as e:
                 step("claude memory .gitignore", False, str(e))
             rc, out = _run([CLAUDE_SYNC], timeout=120)
-            step("sync.sh (laptop)", rc == 0, out.strip()[-800:] or "synced")
+            step("sync.sh (Laptop)", rc == 0, out.strip()[-800:] or "synced")
             rc, out = _run_on("mini", "~/.claude/sync.sh", timeout=120)
-            step("sync.sh (mini)", rc == 0, out.strip()[-800:] or "synced")
+            step("sync.sh (Minerva)", rc == 0, out.strip()[-800:] or "synced")
 
-        # 7. Flip home and save.
+        # Flip home and save.
         cfg = load_config()
         for entry in cfg:
             if isinstance(entry, dict) and entry.get("name") == name:
@@ -1527,11 +1808,12 @@ def move_project(name, to, dry_run=True, skip_memory_sync=False):
                 if (entry.get("ssh") or "").strip() == MINI_SSH:
                     entry["ssh"] = None
         save_config(cfg)
-        step("set home", True, f"{name} now lives on the {label[to]}")
-        _mini_wake.set()
-        return result(all(e["ok"] for e in log))
+        step("set home", True, f"{name} now lives on {D}")
+        ok = all(e["ok"] for e in log)
     finally:
         _move_lock.release()
+    _refresh_dirty()
+    return result(ok)
 
 
 # Hammerspoon runs a tiny focus server on 127.0.0.1:8460 (see
@@ -1997,9 +2279,48 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .area-section.empty .cards { min-height: 70px; border: 2px dashed rgba(255,255,255,0.15); border-radius: 16px; }
         .cards.drop-zone { outline: 2px dashed #8fd4a5; outline-offset: 6px; border-radius: 16px; }
         .card.filtered { display: none; }
-        .card-loc { position: absolute; bottom: 8px; right: 8px; font-size: 0.66rem; line-height: 1.4;
-                    background: rgba(0,0,0,0.28); padding: 1px 7px; border-radius: 999px; opacity: 0.75;
-                    max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        /* Location badge: where the project lives. Own dark translucent backing
+           so it reads on any card colour (incl. light ones). */
+        .project-card { padding-bottom: 2.7rem; }
+        .loc-badge { position: absolute; bottom: 8px; right: 8px; display: inline-flex; align-items: center;
+                     gap: 5px; font-size: 0.72rem; line-height: 1; font-weight: 700; letter-spacing: 0.12em;
+                     padding: 5px 10px 5px 8px; border-radius: 999px; white-space: nowrap;
+                     max-width: 62%; overflow: hidden; text-overflow: ellipsis;
+                     background: rgba(12,14,22,0.66); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
+        .loc-badge .em { font-size: 0.85rem; letter-spacing: 0; margin-right: 2px; }
+        .loc-badge.minerva { color: #dbe6f5; border: 1px solid #9fb4d0;
+                            box-shadow: 0 0 9px rgba(159,180,208,0.45), inset 0 0 6px rgba(159,180,208,0.18);
+                            text-shadow: 0 0 6px rgba(159,180,208,0.4); }
+        .loc-badge.laptop { color: #cbd5e1; border: 1px solid rgba(203,213,225,0.28); font-weight: 600; }
+        .loc-badge.remote { color: #cbd5e1; border: 1px solid rgba(203,213,225,0.28); font-weight: 500;
+                            letter-spacing: 0.02em; }
+        /* Minerva-home cards: a thin silver/steel-blue inner frame with a brighter corner. */
+        .project-card.home-minerva::after { content: ''; position: absolute; inset: 5px; border-radius: 12px;
+                            border: 1px solid rgba(159,180,208,0.55); pointer-events: none;
+                            box-shadow: inset 0 0 0 1px rgba(10,20,40,0.28), 0 0 0 1px rgba(10,20,40,0.22); }
+        .project-card.home-minerva::before { content: ''; position: absolute; right: 5px; top: 5px;
+                            width: 30px; height: 30px; border-right: 2px solid #9fb4d0; border-top: 2px solid #9fb4d0;
+                            border-top-right-radius: 12px; pointer-events: none; opacity: 0.85; }
+                .card-actions { display: flex; gap: 6px; margin-top: 0.6rem; justify-content: center; }
+        .card-actions .card-alt { margin-top: 0; }
+        .card-sync { font-weight: 700; padding: 3px 9px !important; }
+        .card-warn { cursor: pointer; }
+        .vpn-strip .vpn-pre { color: #9fb4d0; font-weight: 600; letter-spacing: 0.02em; }
+        /* Sync dialog */
+        .sync-modal { max-width: 520px; }
+        .sync-modal h2 { margin-bottom: 0.4rem; }
+        .sync-sub { color: #94a3b8; font-size: 0.8rem; margin-bottom: 1rem; }
+        .sync-dir { display: flex; margin-bottom: 0.9rem; }
+        .sync-dir button { flex: 1; padding: 7px 10px; font-size: 0.82rem; }
+        .sync-opt { display: flex; gap: .5rem; align-items: center; font-size: 0.85rem; color: #cbd5e1; margin-bottom: 0.3rem; }
+        .sync-note { color: #7c89a3; font-size: 0.72rem; margin-bottom: 0.8rem; }
+        .sync-btns { display: flex; gap: 0.5rem; align-items: center; }
+        .sync-btns .btn { white-space: nowrap; }
+        .sync-btns .spacer { flex: 1; }
+        .btn-link { background: none; border: none; color: #9fb4d0; cursor: pointer; font-size: 0.82rem; padding: 0.4rem; }
+        .btn-link:hover { text-decoration: underline; }
+        .move-log details summary { cursor: pointer; }
+        .move-log .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #cbd5e1; white-space: pre; }
         .card-status { position: absolute; bottom: 9px; left: 10px; display: flex; gap: 6px; align-items: center; }
         .card-live { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; opacity: 0.8; }
         .card-live.on { background: #4ade80; border-color: #4ade80; box-shadow: 0 0 6px #4ade80; opacity: 1; }
@@ -2713,8 +3034,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="launcher-bar">
                 <div class="seg" id="launcher-filter">
                     <button data-f="all" onclick="setLauncherFilter('all')">All</button>
-                    <button data-f="mini" onclick="setLauncherFilter('mini')">🖥 Mini</button>
-                    <button data-f="local" onclick="setLauncherFilter('local')">💻 Local</button>
+                    <button data-f="mini" onclick="setLauncherFilter('mini')">🦉 Minerva</button>
+                    <button data-f="local" onclick="setLauncherFilter('local')">💻 Laptop</button>
                 </div>
                 <span class="mini-status" id="mini-status"></span>
                 <span class="vpn-strip" id="vpn-strip"></span>
@@ -2767,13 +3088,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <label>Home</label>
                         <select id="project-home">
                             <option value="local">💻 Laptop</option>
-                            <option value="mini">🖥 Mini</option>
+                            <option value="mini">🦉 Minerva</option>
                         </select>
                     </div>
                 </div>
 
                 <div class="form-group">
-                    <label>Needs VPN (on the mini)</label>
+                    <label>Needs VPN (runs on Minerva)</label>
                     <div style="display:flex;gap:1.2rem">
                         <label style="display:flex;gap:.45rem;align-items:center;font-weight:normal;">
                             <input type="checkbox" class="needs-vpn" value="cxro" style="width:auto;"> CXRO (rose.lbl.gov)
@@ -2806,7 +3127,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <div class="form-group">
                     <label>SSH Command (optional, other hosts)</label>
                     <input type="text" id="project-ssh" placeholder="user@hostname">
-                    <small style="color:#7c89a3;font-size:0.72rem;">For hosts other than the mini (use Home for that). If set, connects via ssh -t and cd's into Directory Path above; Home is then ignored.</small>
+                    <small style="color:#7c89a3;font-size:0.72rem;">For hosts other than Minerva (use Home for that). If set, connects via ssh -t and cd's into Directory Path above; Home is then ignored.</small>
                 </div>
 
                 <div class="form-group">
@@ -2820,9 +3141,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
 
                 <details class="adv">
-                    <summary>Advanced (mini session, move setup)</summary>
+                    <summary>Advanced (Minerva session, move/sync setup)</summary>
                     <div class="form-group">
-                        <label>tmux session name on the mini</label>
+                        <label>tmux session name on Minerva</label>
                         <input type="text" id="project-tmux-session" placeholder="(derived from the name)">
                     </div>
                     <div class="form-group">
@@ -2830,7 +3151,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <input type="text" id="project-setup" placeholder="e.g. npm ci">
                     </div>
                     <div class="form-group">
-                        <label>Extra gitignored files to copy on move</label>
+                        <label>Extra gitignored files to copy on move / sync</label>
                         <input type="text" id="project-sync-extra" placeholder="e.g. .env, config/local.json">
                     </div>
                 </details>
@@ -2860,6 +3181,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
+    <div class="modal-overlay" id="sync-modal" onclick="if (event.target === this) closeSyncModal()">
+        <div class="modal sync-modal">
+            <h2 id="sync-title">⇄ Sync</h2>
+            <div class="sync-sub" id="sync-sub"></div>
+            <div class="seg sync-dir" id="sync-dir">
+                <button type="button" data-d="to_mini" onclick="setSyncDir('to_mini')">💻 Laptop → Minerva</button>
+                <button type="button" data-d="to_local" onclick="setSyncDir('to_local')">Minerva → Laptop 💻</button>
+            </div>
+            <label class="sync-opt" id="sync-unc-wrap">
+                <input type="checkbox" id="sync-unc" style="width:auto;" onchange="syncParamsChanged()"> Include uncommitted changes
+            </label>
+            <div class="sync-note" id="sync-note"></div>
+            <div class="sync-btns">
+                <button type="button" class="btn btn-secondary" id="sync-check" onclick="runSync(true)">Check</button>
+                <button type="button" class="btn btn-primary" id="sync-go" onclick="runSync(false)" disabled>Sync</button>
+                <span class="spacer"></span>
+                <button type="button" class="btn-link" onclick="openMoveFromSync()" title="make the other machine this project's home">Move…</button>
+                <button type="button" class="btn btn-secondary" onclick="closeSyncModal()">Close</button>
+            </div>
+            <div class="move-log" id="sync-log"></div>
+        </div>
+    </div>
+
     <script>
         let projects = [];
 
@@ -2878,7 +3222,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         // ---- Launcher: areas, homes (laptop / mini), live mini sessions ----
         const AREAS = [['hooktheory','Hooktheory'], ['euvt','EUVT'], ['cxro','CXRO'],
                        ['personal','Personal'], ['system','System']];
-        const HOST_NAME = { local: 'laptop', mini: 'mini' };
+        const HOST_NAME = { local: 'Laptop', mini: 'Minerva' };
+        function locBadgeHtml(home) {
+            return home === 'mini'
+                ? `<span class="loc-badge minerva" title="lives on Minerva (the Mac mini)"><span class="em">🦉</span>MINERVA</span>`
+                : `<span class="loc-badge laptop" title="lives on the Laptop"><span class="em">💻</span>LAPTOP</span>`;
+        }
         let launcherFilter = localStorage.getItem('launcherFilter') || 'all';
         let miniInfo = null;
         const VPN_KEYS = ['cxro', 'euvtech'];
@@ -2915,18 +3264,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const home = homeOf(p);
             const other = otherHostOf(p);
             const loc = home === 'remote'
-                ? `<span class="card-loc" title="ssh ${escapeHtml(p.ssh)}">🌐 ${escapeHtml(p.ssh)}</span>`
-                : `<span class="card-loc" title="lives on the ${HOST_NAME[home]}">${home === 'mini' ? '🖥 mini' : '💻 local'}</span>`;
+                ? `<span class="loc-badge remote" title="ssh ${escapeHtml(p.ssh)}">🌐 ${escapeHtml(p.ssh)}</span>`
+                : locBadgeHtml(home);
             const live = home === 'mini'
-                ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking the mini…"></span>` : '';
-            const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none">⚠️</span>` : '';
+                ? `<span class="card-live unknown" data-live="${escapeHtml(p.name)}" title="checking Minerva…"></span>` : '';
+            const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none" onclick="event.stopPropagation(); openSyncFromWarn(${i})">⚠️</span>` : '';
             const vpn = needsVpnOf(p).length
                 ? `<span class="card-vpn" data-vpn="${escapeHtml(p.name)}" title="needs VPN: ${needsVpnOf(p).map(v => VPN_LABEL[v]).join(', ')}">🔐</span>` : '';
+            // Buttons inside the draggable card: suspend the card's drag while
+            // pressed so a click never turns into a reorder.
+            const noDrag = `draggable="false" onpointerdown="this.closest('.card').draggable=false" onpointerup="this.closest('.card').draggable=true" onpointerleave="this.closest('.card').draggable=true"`;
             const alt = other
-                ? `<button class="card-alt" draggable="false" onclick="event.stopPropagation(); launch(${i}, '${other}')" title="launch on the ${HOST_NAME[other]} instead">open on ${HOST_NAME[other]}</button>` : '';
+                ? `<div class="card-actions"><button class="card-alt" ${noDrag} onclick="event.stopPropagation(); launch(${i}, '${other}')" title="launch on ${HOST_NAME[other]} instead">open on ${HOST_NAME[other]}</button>` +
+                  `<button class="card-alt card-sync" ${noDrag} onclick="event.stopPropagation(); openSyncModal(${i})" title="sync the Laptop and Minerva copies (home stays ${HOST_NAME[home]})">⇄</button></div>` : '';
             const path = home === 'remote' ? 'SSH: ' + escapeHtml(p.ssh) : escapeHtml(truncatePath(p.directory || ''));
             return `
-                <div class="card project-card${passesFilter(p) ? '' : ' filtered'}" draggable="true" data-index="${i}" data-area="${areaOf(p)}" title="Click to launch on the ${HOST_NAME[home] || 'remote host'} · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
+                <div class="card project-card${passesFilter(p) ? '' : ' filtered'}${home === 'mini' ? ' home-minerva' : ''}" draggable="true" data-index="${i}" data-area="${areaOf(p)}" title="Click to launch on ${HOST_NAME[home] || 'the remote host'} · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
                     <button class="card-info" title="Project info & history" onclick="event.stopPropagation(); openInfo(${i})">ℹ️</button>
                     <button class="card-edit" onclick="event.stopPropagation(); openEditModal(${i})">Edit</button>
                     <div class="card-icon">${p.icon || '📁'}</div>
@@ -3057,14 +3410,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const d = miniInfo;
             const st = document.getElementById('mini-status');
             if (st) {
-                if (!d || d.pending) st.textContent = 'mini: checking…';
-                else if (!d.reachable) st.textContent = 'mini: unreachable';
-                else st.textContent = `mini: ${Object.keys(d.sessions || {}).length} tmux session(s)`;
+                if (!d || d.pending) st.textContent = 'Minerva: checking…';
+                else if (!d.reachable) st.textContent = 'Minerva: unreachable';
+                else { const n = Object.keys(d.sessions || {}).length;
+                       st.textContent = `Minerva: ${n} tmux session${n === 1 ? '' : 's'}`; }
             }
             document.querySelectorAll('#cards [data-live]').forEach(el => {
                 const name = el.dataset.live;
-                if (!d || d.pending) { el.className = 'card-live unknown'; el.title = 'checking the mini…'; return; }
-                if (!d.reachable) { el.className = 'card-live unknown'; el.title = 'mini unreachable'; return; }
+                if (!d || d.pending) { el.className = 'card-live unknown'; el.title = 'checking Minerva…'; return; }
+                if (!d.reachable) { el.className = 'card-live unknown'; el.title = 'Minerva unreachable'; return; }
                 const s = (d.projects || {})[name];
                 if (s && s.live) {
                     el.className = 'card-live on';
@@ -3072,7 +3426,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                                (s.claude ? 'claude running' : 'no claude');
                 } else {
                     el.className = 'card-live';
-                    el.title = `tmux ${s ? s.session : ''} not running on the mini`;
+                    el.title = `tmux ${s ? s.session : ''} not running on Minerva`;
                 }
             });
             renderVpnStrip();
@@ -3088,7 +3442,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.querySelectorAll('#cards [data-warn]').forEach(el => {
                 const w = d && (d.dirty || {})[el.dataset.warn];
                 el.style.display = w ? '' : 'none';
-                if (w) el.title = `the ${HOST_NAME[w.host]} copy has ${w.files} uncommitted change(s)`;
+                if (w) {
+                    const p = projects.find(x => x.name === el.dataset.warn);
+                    const home = p ? homeOf(p) : null;
+                    el.title = `The ${HOST_NAME[w.host]} copy has ${w.files} uncommitted change(s)` +
+                        (home && home !== w.host ? ` (${HOST_NAME[home]} is home).` : '.') +
+                        ` Click to Sync ${HOST_NAME[w.host]} → ${HOST_NAME[w.host === 'mini' ? 'local' : 'mini']} with "Include uncommitted changes", or commit and push them.`;
+                }
             });
         }
 
@@ -3119,7 +3479,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function vpnActionsHtml(v, st, primary) {
             const cls = primary ? 'vpn-btn primary' : 'vpn-btn';
             if (v === 'cxro')
-                return st === 'down' ? `<button class="${cls}" onclick="vpnAction('cxro','restart', this)" title="opens a window on the mini for sudo launchctl kickstart">Restart</button>` : '';
+                return st === 'down' ? `<button class="${cls}" onclick="vpnAction('cxro','restart', this)" title="opens a window on Minerva for sudo launchctl kickstart">Restart</button>` : '';
             if (st === 'down') return `<button class="${cls}" onclick="vpnAction('euvtech','connect', this)">Connect</button>`;
             if (st === 'auth_pending') {
                 const url = ((miniInfo.vpns || {}).euvtech || {}).signin_url;
@@ -3133,12 +3493,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!el) return;
             const d = miniInfo;
             if (!d || d.pending || !d.reachable) { el.innerHTML = ''; return; }
-            el.innerHTML = VPN_KEYS.map(v => {
+            el.innerHTML = '<span class="vpn-pre" title="these VPNs run on Minerva, not the Laptop">Minerva VPNs:</span>' + VPN_KEYS.map(v => {
                 const st = vpnState(v);
                 const dot = st === 'up' ? 'up' : st === 'down' ? 'down' : st === 'unknown' ? 'unknown' : 'pending';
                 const extra = (v === 'euvtech' && (st === 'up' || st === 'starting' || st === 'auth_pending'))
                     ? `<button class="vpn-btn quiet" onclick="vpnAction('euvtech','disconnect', this)" title="send Ctrl-C to the VPN window">✕</button>` : '';
-                return `<span class="vpn-item" title="${VPN_LABEL[v]} VPN on the mini: ${VPN_STATE_TEXT[st] || st}">` +
+                return `<span class="vpn-item" title="${VPN_LABEL[v]} VPN on Minerva: ${VPN_STATE_TEXT[st] || st}">` +
                        `<b>${VPN_LABEL[v]}</b><span class="vdot ${dot}"></span>${VPN_STATE_TEXT[st] || st}` +
                        `${vpnActionsHtml(v, st, false)}${extra}</span>`;
             }).join('');
@@ -3302,7 +3662,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 document.getElementById('move-go').textContent = `Move to ${HOST_NAME[other]}`;
                 document.getElementById('move-desc').textContent =
                     `Brings the ${HOST_NAME[other]} copy up to date (git clone/pull, or rsync if not a git repo), ` +
-                    `copies extra files, runs setup, syncs Claude memory, then makes the ${HOST_NAME[other]} its home. ` +
+                    `copies extra files, runs setup, syncs Claude memory, then makes ${HOST_NAME[other]} its home. ` +
                     `Refuses if the ${HOST_NAME[home]} copy has uncommitted or unpushed work.`;
             }
         }
@@ -3312,18 +3672,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             el.style.display = el.style.display === 'none' ? '' : 'none';
         }
 
-        function renderMoveLog(r) {
-            const lines = (r.log || []).map(st => {
-                const list = (title, items) => items && items.length
-                    ? `<details open><summary>${title} (${items.length})</summary>${items.map(escapeHtml).join('<br>')}</details>` : '';
+        function logStepsHtml(r) {
+            return (r.log || []).map(st => {
+                const list = (title, items, open) => items && items.length
+                    ? `<details${open && items.length <= 40 ? ' open' : ''}><summary>${title} (${items.length})</summary>` +
+                      `<div class="mono">${items.map(escapeHtml).join('\n')}</div></details>` : '';
                 return `<div class="ms${st.ok ? '' : ' bad'}">${st.ok ? '✓' : '✗'} <b>${escapeHtml(st.step)}</b>` +
                        (st.detail ? ' — ' + escapeHtml(st.detail) : '') + '</div>' +
-                       list('files', st.files) + list('commits', st.commits);
-            });
+                       list('files', st.files, true) + list('commits', st.commits, true) +
+                       list('deleted', st.deleted, true) + list('changes', st.items, true);
+            }).join('');
+        }
+        function renderMoveLog(r) {
             const head = r.dry_run
                 ? (r.ok ? '<div class="ms"><b>Dry run OK</b>: nothing was changed.</div>' : '<div class="ms bad"><b>Dry run: move would be refused.</b></div>')
                 : (r.ok ? '<div class="ms"><b>Moved.</b></div>' : '<div class="ms bad"><b>Move stopped.</b></div>');
-            document.getElementById('move-log').innerHTML = head + lines.join('');
+            document.getElementById('move-log').innerHTML = head + logStepsHtml(r);
         }
 
         async function runMove(dry) {
@@ -3331,7 +3695,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const p = projects[idx];
             const to = p && otherHostOf(p);
             if (!to) return;
-            if (!dry && !confirm(`Move "${p.name}" to the ${HOST_NAME[to]}?`)) return;
+            if (!dry && !confirm(`Move "${p.name}" to ${HOST_NAME[to]} (and make it the home)?`)) return;
             const btns = ['move-dry', 'move-go'].map(id => document.getElementById(id));
             btns.forEach(b => b.disabled = true);
             document.getElementById('move-log').innerHTML = `<div class="ms">${dry ? 'Checking' : 'Moving'}… (this can take a while)</div>`;
@@ -3366,6 +3730,106 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function closeModal() {
             document.getElementById('modal').classList.remove('active');
+        }
+
+        // ---- Sync dialog: bring the other copy up to date; home unchanged ----
+        let syncState = null;   // {name, dir, checkedKey, busy}
+        const syncKinds = {};   // project name -> 'git' | 'folder' (learned from a Check)
+        function syncKey() { return syncState.dir + '|' + document.getElementById('sync-unc').checked; }
+        function openSyncModal(index, dir, unc) {
+            const p = projects[index];
+            if (!p || !otherHostOf(p)) return;
+            const home = homeOf(p);
+            syncState = { name: p.name, dir: dir || (home === 'mini' ? 'to_local' : 'to_mini'),
+                          checkedKey: null, busy: false };
+            document.getElementById('sync-title').textContent = `⇄ Sync ${p.name}`;
+            document.getElementById('sync-sub').textContent =
+                `Home: ${HOST_NAME[home]}. Brings the other copy up to date; the home doesn't change.`;
+            document.getElementById('sync-unc').checked = !!unc;
+            document.getElementById('sync-unc-wrap').style.display = syncKinds[p.name] === 'folder' ? 'none' : '';
+            document.getElementById('sync-log').innerHTML = '';
+            setSyncDir(syncState.dir);
+            document.getElementById('sync-modal').classList.add('active');
+        }
+        function openSyncFromWarn(index) {
+            const p = projects[index];
+            const w = p && miniInfo && (miniInfo.dirty || {})[p.name];
+            if (!w) return openSyncModal(index);
+            openSyncModal(index, w.host === 'mini' ? 'to_local' : 'to_mini', true);
+        }
+        function closeSyncModal() {
+            if (syncState && syncState.busy) return;
+            document.getElementById('sync-modal').classList.remove('active');
+        }
+        function setSyncDir(d) {
+            if (!syncState || syncState.busy) return;
+            syncState.dir = d;
+            document.querySelectorAll('#sync-dir button').forEach(b => b.classList.toggle('active', b.dataset.d === d));
+            syncParamsChanged();
+        }
+        function syncParamsChanged() {
+            if (!syncState) return;
+            const go = document.getElementById('sync-go');
+            go.disabled = syncState.checkedKey !== syncKey();
+            const [src, dst] = syncState.dir === 'to_mini' ? ['Laptop', 'Minerva'] : ['Minerva', 'Laptop'];
+            go.textContent = `Sync ${src} → ${dst}`;
+            const unc = document.getElementById('sync-unc').checked;
+            document.getElementById('sync-note').textContent = unc
+                ? `Git: both copies must be on the same branch and commit and the ${dst} copy must be clean; ` +
+                  `then the ${src} copy's modified, untracked and deleted files are mirrored (never .git or ignored files).`
+                : `Git: committed work only (the ${src} copy must be clean and pushed; the ${dst} copy is cloned or ` +
+                  `fast-forwarded, never switched to another branch). Plain folders: rsync without deletes. Run Check first.`;
+        }
+        async function runSync(dry) {
+            if (!syncState || syncState.busy) return;
+            const key = syncKey();
+            if (!dry && syncState.checkedKey !== key) return;
+            const unc = document.getElementById('sync-unc').checked;
+            const [src, dst] = syncState.dir === 'to_mini' ? ['Laptop', 'Minerva'] : ['Minerva', 'Laptop'];
+            if (!dry && !confirm(`Sync "${syncState.name}" ${src} → ${dst}` + (unc ? ' including uncommitted changes' : '') + '?')) return;
+            const btns = ['sync-check', 'sync-go'].map(id => document.getElementById(id));
+            btns.forEach(b => b.disabled = true);
+            syncState.busy = true;
+            const log = document.getElementById('sync-log');
+            log.innerHTML = `<div class="ms">${dry ? 'Checking' : 'Syncing'}… (this can take a while)</div>`;
+            let r = null;
+            try {
+                const res = await fetch('/api/sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: syncState.name, direction: syncState.dir,
+                                           include_uncommitted: unc, dry_run: dry })
+                });
+                r = await res.json();
+                const kind = (r.plan || {}).kind;
+                if (kind) syncKinds[syncState.name] = kind === 'folder' ? 'folder' : 'git';
+                if (kind === 'folder') {
+                    document.getElementById('sync-unc').checked = false;
+                    document.getElementById('sync-unc-wrap').style.display = 'none';
+                }
+                const head = dry
+                    ? (r.ok ? `<div class="ms"><b>Check OK</b>: nothing was changed. Review the plan, then Sync.</div>`
+                            : '<div class="ms bad"><b>Sync would be refused.</b></div>')
+                    : (r.ok ? `<div class="ms"><b>Synced ${src} → ${dst}.</b></div>` : '<div class="ms bad"><b>Sync stopped.</b></div>');
+                log.innerHTML = head + logStepsHtml(r);
+            } catch (e) {
+                log.innerHTML = `<div class="ms bad">✗ request failed: ${escapeHtml(String(e))}</div>`;
+            } finally {
+                syncState.busy = false;
+                syncState.checkedKey = (dry && r && r.ok) ? syncKey() : null;
+                btns[0].disabled = false;
+                syncParamsChanged();
+                if (!dry) pollMini();
+            }
+        }
+        function openMoveFromSync() {
+            if (!syncState || syncState.busy) return;
+            const i = projects.findIndex(x => x.name === syncState.name);
+            closeSyncModal();
+            if (i < 0) return;
+            openEditModal(i);
+            document.getElementById('move-panel').style.display = '';
+            document.getElementById('move-group').scrollIntoView({ block: 'center' });
         }
 
         document.getElementById('project-bg-picker').addEventListener('input', (e) => {
@@ -5024,6 +5488,13 @@ class Handler(BaseHTTPRequestHandler):
             res = move_project(data.get("name", ""), data.get("to", ""),
                                dry_run=bool(data.get("dry_run", True)),
                                skip_memory_sync=bool(data.get("skip_memory_sync")))
+            self._send_response(json.dumps(res), "application/json")
+
+        elif self.path == "/api/sync":
+            data = json.loads(body or "{}")
+            res = sync_project(data.get("name", ""), data.get("direction", ""),
+                               include_uncommitted=bool(data.get("include_uncommitted")),
+                               dry_run=bool(data.get("dry_run", True)))
             self._send_response(json.dumps(res), "application/json")
 
         elif self.path == "/api/launch":
