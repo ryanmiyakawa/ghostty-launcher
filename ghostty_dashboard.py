@@ -670,7 +670,57 @@ def save_config(projects):
         json.dump(projects, f, indent=2)
 
 
-def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None, command=None):
+MOSH_SERVER_DEFAULT = "/opt/homebrew/bin/mosh-server"
+
+
+def _tmux_session_name(title, directory):
+    """tmux forbids '.' and ':' in session names; keep it to [A-Za-z0-9_-]."""
+    base = title or os.path.basename(os.path.normpath(directory or "")) or "main"
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", base).strip("-") or "main"
+
+
+def _remote_path(directory):
+    """Shell-quote a remote path but leave a leading ~ / ~/ expandable."""
+    if directory == "~":
+        return "~"
+    if directory.startswith("~/"):
+        return "~/" + shlex.quote(directory[2:])
+    return shlex.quote(directory)
+
+
+def _remote_argv(ssh, directory, title, command, tmux, transport, mosh_server):
+    """argv (after Ghostty's -e) for an ssh/mosh project.
+
+    tmux=True attaches to (or creates) a persistent session named after the
+    project, so closing the laptop or the window only detaches: the remote
+    session (and the claude inside it) keeps running. transport="mosh" swaps
+    ssh for mosh so the window itself also survives sleep / network changes.
+    """
+    cd = f"cd {_remote_path(directory)} && " if directory else ""
+    if tmux:
+        remote = f"{cd}exec tmux new-session -A -s {_tmux_session_name(title, directory)}"
+        if command:
+            # Only runs when the session is first created; -A ignores it on attach.
+            remote += " " + shlex.quote(f'{command}; exec "$SHELL" -l')
+    elif directory:
+        remote = f"{cd}exec $SHELL -l"
+    else:
+        remote = None
+
+    if transport == "mosh":
+        argv = ["mosh", f"--server={mosh_server or MOSH_SERVER_DEFAULT}", ssh]
+        if remote:
+            # mosh-server execs its command without a shell, and non-login
+            # sessions lack Homebrew's PATH: run it through a login zsh.
+            argv += ["--", "/bin/zsh", "-lc", remote]
+        return argv
+    if remote:
+        return ["ssh", "-t", ssh, remote]
+    return ["ssh", ssh]
+
+
+def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=None, command=None,
+                   tmux=False, transport="ssh", mosh_server=None):
     # Only expand ~ locally. For ssh entries `directory` is a remote path, so
     # leave ~ intact and let the remote shell expand it against its own $HOME.
     if not ssh:
@@ -695,14 +745,10 @@ def launch_ghostty(directory, background, foreground="#ffffff", ssh=None, title=
         # SSH into remote server. Pass argv as separate tokens (Ghostty's -e
         # wants command + each arg distinct; a single glued "ssh host" string
         # is exec'd as a program literally named that, and silently fails).
-        if directory:
-            # For ssh entries `directory` is the *remote* working dir: -t forces
-            # a PTY, cd into it, then hand off to a login shell so the session
-            # lands project-scoped and stays interactive.
-            remote = f"cd {shlex.quote(directory)} && exec $SHELL -l"
-            cmd.extend(["-e", "ssh", "-t", ssh, remote])
-        else:
-            cmd.extend(["-e", "ssh", ssh])
+        # For ssh entries `directory` is the *remote* working dir; see
+        # _remote_argv for the plain / tmux / mosh variants.
+        cmd.append("-e")
+        cmd.extend(_remote_argv(ssh, directory, title, command, tmux, transport, mosh_server))
     else:
         # Local directory
         cmd.append(f"--working-directory={directory}")
@@ -1079,6 +1125,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             border-color: rgba(255,255,255,0.3);
             box-shadow: 0 12px 40px rgba(0,0,0,0.4);
         }
+
+        /* Drag-to-reorder for project cards */
+        .card.dragging { opacity: 0.35; transform: none; }
+        .card.drop-before { box-shadow: -6px 0 0 0 #8fd4a5; }
+        .card.drop-after  { box-shadow:  6px 0 0 0 #8fd4a5; }
 
         .card-icon { font-size: 3rem; margin-bottom: 0.75rem; }
         .card-name { font-size: 1.1rem; font-weight: 600; margin-bottom: 0.25rem; }
@@ -1868,6 +1919,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 </div>
 
                 <div class="form-group">
+                    <label style="display:flex;gap:.5rem;align-items:center;font-weight:normal;">
+                        <input type="checkbox" id="project-tmux" style="width:auto;"> Persistent tmux session (remote only)
+                    </label>
+                    <label style="display:flex;gap:.5rem;align-items:center;font-weight:normal;">
+                        <input type="checkbox" id="project-mosh" style="width:auto;"> Connect with mosh instead of ssh
+                    </label>
+                    <small style="color:#7c89a3;font-size:0.72rem;">tmux: reattaches to a session named after the project, so closing the window only detaches. mosh: the window survives sleep / network changes.</small>
+                </div>
+
+                <div class="form-group">
                     <label>Background Color</label>
                     <div class="color-input-wrapper">
                         <input type="color" id="project-bg-picker" value="#1a1a2e">
@@ -1927,7 +1988,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
 
             container.innerHTML = projects.map((p, i) => `
-                <div class="card" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
+                <div class="card project-card" draggable="true" data-index="${i}" title="Click to launch · drag to reorder" style="background: ${p.background}; color: ${p.foreground || '#ffffff'}" onclick="launch(${i})">
                     <button class="card-info" title="Project info & history" onclick="event.stopPropagation(); openInfo(${i})">ℹ️</button>
                     <button class="card-edit" onclick="event.stopPropagation(); openEditModal(${i})">Edit</button>
                     <div class="card-icon">${p.icon || '📁'}</div>
@@ -1940,6 +2001,56 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <div class="card-name">Add Project</div>
                 </div>
             `;
+            wireProjectDrag(container);
+        }
+
+        // Drag a project card onto another to move it before/after that card
+        // (by which half of the target the pointer is over). The new order is
+        // saved to the config immediately, so it sticks across restarts.
+        let dragFrom = null;
+        function wireProjectDrag(container) {
+            const clearMarks = () => container.querySelectorAll('.drop-before, .drop-after')
+                .forEach(el => el.classList.remove('drop-before', 'drop-after'));
+            container.querySelectorAll('.project-card').forEach(card => {
+                card.addEventListener('dragstart', e => {
+                    dragFrom = parseInt(card.dataset.index);
+                    card.classList.add('dragging');
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', String(dragFrom));
+                });
+                card.addEventListener('dragend', () => {
+                    card.classList.remove('dragging');
+                    clearMarks();
+                    dragFrom = null;
+                });
+                card.addEventListener('dragover', e => {
+                    if (dragFrom === null) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const r = card.getBoundingClientRect();
+                    const after = (e.clientX - r.left) > r.width / 2;
+                    clearMarks();
+                    if (parseInt(card.dataset.index) !== dragFrom)
+                        card.classList.add(after ? 'drop-after' : 'drop-before');
+                });
+                card.addEventListener('drop', async e => {
+                    e.preventDefault();
+                    if (dragFrom === null) return;
+                    const to = parseInt(card.dataset.index);
+                    const r = card.getBoundingClientRect();
+                    const after = (e.clientX - r.left) > r.width / 2;
+                    const from = dragFrom;
+                    dragFrom = null;
+                    clearMarks();
+                    if (to === from) return;
+                    const [moved] = projects.splice(from, 1);
+                    let insertAt = to + (after ? 1 : 0);
+                    if (from < insertAt) insertAt -= 1;   // indices shifted by the removal
+                    projects.splice(insertAt, 0, moved);
+                    renderCards();
+                    await saveProjects();
+                });
+            });
         }
 
         function truncatePath(path) {
@@ -1978,7 +2089,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     foreground: p.foreground || '#ffffff',
                     ssh: p.ssh || null,
                     title: p.name || null,
-                    command: p.command || null
+                    command: p.command || null,
+                    tmux: !!p.tmux,
+                    transport: p.transport || 'ssh',
+                    mosh_server: p.mosh_server || null
                 })
             });
         }
@@ -1990,6 +2104,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-icon').value = '📁';
             document.getElementById('project-directory').value = '';
             document.getElementById('project-ssh').value = '';
+            document.getElementById('project-tmux').checked = false;
+            document.getElementById('project-mosh').checked = false;
             document.getElementById('project-bg').value = '#1a1a2e';
             document.getElementById('project-bg-picker').value = '#1a1a2e';
             document.getElementById('project-fg').value = '#ffffff';
@@ -2006,6 +2122,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-icon').value = p.icon || '📁';
             document.getElementById('project-directory').value = p.directory || '';
             document.getElementById('project-ssh').value = p.ssh || '';
+            document.getElementById('project-tmux').checked = !!p.tmux;
+            document.getElementById('project-mosh').checked = p.transport === 'mosh';
             document.getElementById('project-bg').value = p.background;
             document.getElementById('project-bg-picker').value = p.background;
             document.getElementById('project-fg').value = p.foreground || '#ffffff';
@@ -2058,6 +2176,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 icon: document.getElementById('project-icon').value || '📁',
                 directory: directory,
                 ssh: ssh || null,
+                tmux: document.getElementById('project-tmux').checked,
+                transport: document.getElementById('project-mosh').checked ? 'mosh' : 'ssh',
                 background: document.getElementById('project-bg').value,
                 foreground: document.getElementById('project-fg').value || '#ffffff'
             };
@@ -3643,7 +3763,10 @@ class Handler(BaseHTTPRequestHandler):
                 data.get("foreground", "#ffffff"),
                 data.get("ssh"),
                 data.get("title"),
-                data.get("command")
+                data.get("command"),
+                bool(data.get("tmux")),
+                data.get("transport") or "ssh",
+                data.get("mosh_server")
             )
             self._send_response(json.dumps({"ok": success}), "application/json")
 
