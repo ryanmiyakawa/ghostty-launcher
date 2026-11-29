@@ -82,3 +82,17 @@ While on that institution's VPN:
   `~/.local/bin/euvtech-split` (profile `~/.vpn/euvtech.ovpn`) in tmux. Enter sudo, open the printed URL on any device.
   Routes only euvtech subnets + the gateway's address. Ctrl-C to disconnect (don't just kill the window).
 - SSH key `id_ed25519_cxrodev` + entries for cxrodev2 / egil-rose / ap3-gateway / ap3-gateway-rm are in the mini's `~/.ssh/config`.
+
+## 11. NAS storage for large data (set up 2026-11-28)
+
+- [x] Synology share `mini-data` + NAS user `mini` (R/W on that share only).
+- [x] On the mini: Finder ⌘K `smb://socsy-bear-nas.local/mini-data`, log in as `mini`, save to keychain.
+- [x] `~/.local/bin/mount-nas` + LaunchAgent `com.rhmiyakawa.mount-nas` keep it mounted at `/Volumes/mini-data`; `~/nas` symlink.
+- [x] Global `~/.claude/CLAUDE.md` section tells Claude on the mini to put large data under `~/nas/`.
+
+## 12. Name "minerva" + plot viewer (2026-11-29; briefly "hermes", then "athena")
+
+- [x] Tailscale name `minerva` (`Tailscale set --hostname=minerva`); laptop `~/.ssh/config` is `Host minerva rm-mini`, HostName `minerva`, HostKeyAlias unchanged. The launcher still uses `rm-mini` internally (MINI_SSH), which works as the alias.
+- [ ] macOS computer name (needs sudo, run on the mini): `sudo scutil --set ComputerName minerva; sudo scutil --set LocalHostName minerva; sudo scutil --set HostName minerva`
+- [x] Plot viewer: `~/.local/bin/view-server.py` + LaunchAgent `com.rhmiyakawa.view-server` serve `~/view` at `http://minerva:8800` (30-day auto-delete).
+- Any dev server bound to 0.0.0.0 is reachable at `http://minerva:<port>` (mini firewall off).
