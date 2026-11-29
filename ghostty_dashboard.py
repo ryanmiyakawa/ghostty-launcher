@@ -304,6 +304,10 @@ def _kill_tunnel_children(*_args):
     _shutting_down = True
     for ctl in _tunnel_ctl.values():
         ctl["run"].clear()
+    try:
+        stop_port_forwards()
+    except Exception:
+        pass
     for ctl in _tunnel_ctl.values():
         proc = ctl.get("proc")
         if proc and proc.poll() is None:
@@ -1122,6 +1126,7 @@ def _mini_poll_loop():
             _poll_mini_once(check)
             if check:
                 last_dirty = now
+            reconcile_port_forwards()
         except Exception as e:  # never let the poller die
             print(f"mini poll error: {e}")
         _mini_wake.wait(VPN_FAST_POLL_SECS if _vpn_fast() else MINI_POLL_SECS)
@@ -1162,7 +1167,181 @@ def mini_sessions():
             "attached": (s or {}).get("attached", 0),
             "claude": bool((s or {}).get("claude")),
         }
+    out["forwards"] = port_forward_status()
     return out
+
+
+# ---- Port forwards for Minerva projects ------------------------------------------
+# A project's `forward_ports` (e.g. [5173, ..., 5178]) are forwarded from the mini
+# to this laptop's localhost while its tmux session runs on the mini (or for a
+# short grace period after a launch, before the poller has seen the session).
+# mosh can't forward ports, so each project gets its own `ssh -N -L ...`, which
+# reconcile_port_forwards() starts, restarts and stops after every mini poll.
+# A port already in use here (e.g. the Local copy's dev server) is skipped and
+# reported "busy"; the tunnel is restarted to pick it up once it frees.
+PF_TAG = "ghostty-launcher-port-forward"   # in argv, to reap orphans at startup
+PF_LAUNCH_GRACE_SECS = 90
+PF_MAX_PORTS = 32
+_pf = {}            # project name -> {"proc", "ports", "busy", "started", "error", "fails", "next_try", "log"}
+_pf_grace = {}      # project name -> forward until (time)
+_pf_lock = threading.Lock()
+
+
+def parse_forward_ports(spec):
+    """[5173, "5174-5176", "3000"] or "5173-5178, 3000" -> sorted unique ints."""
+    if isinstance(spec, (int, str)):
+        spec = [spec]
+    ports = set()
+    for item in spec or []:
+        for part in str(item).replace(",", " ").split():
+            a, _, b = part.partition("-")
+            try:
+                lo, hi = int(a), int(b or a)
+            except ValueError:
+                continue
+            if 1 <= lo <= hi <= 65535 and hi - lo < PF_MAX_PORTS:
+                ports.update(range(lo, hi + 1))
+    return sorted(ports)[:PF_MAX_PORTS]
+
+
+def _port_free(port):
+    """Nothing listens on localhost:port here (IPv4 or IPv6 loopback)."""
+    import socket
+    for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(fam, socket.SOCK_STREAM) as s:
+                # Like ssh/vite: lingering TIME_WAIT connections don't count,
+                # only a live listener does.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((addr, port))
+        except OSError as e:
+            if fam == socket.AF_INET6 and e.errno in (47, 49):   # no IPv6 loopback
+                continue
+            return False
+    return True
+
+
+def _pf_alive(ent):
+    return bool(ent and ent.get("proc") and ent["proc"].poll() is None)
+
+
+def _pf_stop(name):
+    ent = _pf.get(name)
+    proc = ent and ent.get("proc")
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if ent:
+        ent["proc"] = None
+        ent["ports"] = []
+
+
+def _pf_start(name, ports, busy):
+    ent = _pf.setdefault(name, {"fails": 0, "next_try": 0})
+    log = tempfile.TemporaryFile()
+    cmd = ["ssh", "-N", "-T", *SSH_OPTS,
+           "-o", "ExitOnForwardFailure=yes",
+           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+           "-o", "ControlMaster=no", "-o", "ControlPath=none",
+           "-o", "PermitLocalCommand=no", "-o", f"LocalCommand={PF_TAG}"]
+    for port in ports:
+        cmd += ["-L", f"{port}:localhost:{port}"]
+    cmd.append(MINI_SSH)
+    ent.update(proc=subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=log),
+               ports=list(ports), busy=list(busy), started=time.time(),
+               error="", log=log)
+
+
+def _pf_note_exit(name):
+    """A tunnel died on its own: keep its error and back off before retrying."""
+    ent = _pf[name]
+    err = ""
+    log = ent.get("log")
+    if log:
+        try:
+            log.seek(0)
+            err = log.read().decode(errors="replace").strip().splitlines()
+            err = err[-1][:200] if err else ""
+            log.close()
+        except Exception:
+            pass
+    lived = time.time() - ent.get("started", 0)
+    ent["fails"] = 0 if lived > 60 else ent.get("fails", 0) + 1
+    ent["next_try"] = time.time() + min(3 * 2 ** ent["fails"], 60)
+    ent.update(proc=None, ports=[], log=None, error=err or "ssh exited")
+
+
+def reconcile_port_forwards():
+    """Start, restart or stop each project's tunnel to match what's wanted."""
+    with _mini_lock:
+        reachable = bool(_mini_cache.get("reachable"))
+        sessions = dict(_mini_cache.get("sessions") or {})
+    now = time.time()
+    wanted = {}
+    for p in load_config():
+        if not isinstance(p, dict) or _is_generic_remote(p) or "mini" not in project_hosts(p):
+            continue
+        ports = parse_forward_ports(p.get("forward_ports"))
+        name = p.get("name", "")
+        if ports and (project_tmux_session(p) in sessions or _pf_grace.get(name, 0) > now):
+            wanted[name] = ports
+    with _pf_lock:
+        for name in list(_pf):
+            if name not in wanted:
+                _pf_stop(name)
+                _pf.pop(name, None)
+        for name, ports in wanted.items():
+            ent = _pf.get(name)
+            if ent and ent.get("proc") and not _pf_alive(ent):
+                _pf_note_exit(name)
+            if _pf_alive(ent):
+                cur = set(ent["ports"])
+                # Restart when the port list changed or a busy port came free.
+                freed = [x for x in ports if x not in cur and _port_free(x)]
+                if cur - set(ports) or freed:
+                    _pf_stop(name)
+                else:
+                    ent["busy"] = [x for x in ports if x not in cur]
+                    continue
+            ent = _pf.setdefault(name, {"fails": 0, "next_try": 0})
+            free = [x for x in ports if _port_free(x)]
+            ent["busy"] = [x for x in ports if x not in free]
+            if free and reachable and now >= ent.get("next_try", 0):
+                _pf_start(name, free, ent["busy"])
+
+
+def port_forward_status():
+    out = {}
+    with _pf_lock:
+        for name, ent in _pf.items():
+            alive = _pf_alive(ent)
+            out[name] = {
+                "state": ("up" if time.time() - ent.get("started", 0) > 3 else "starting")
+                         if alive else ("error" if ent.get("error")
+                                        else "busy" if ent.get("busy") else "waiting"),
+                "ports": ent.get("ports", []) if alive else [],
+                "busy": ent.get("busy", []),
+                "error": "" if alive else ent.get("error", ""),
+            }
+    return out
+
+
+def port_forward_kick(p):
+    """A project was just launched on the mini: forward its ports right away."""
+    if not parse_forward_ports(p.get("forward_ports")):
+        return
+    _pf_grace[p.get("name", "")] = time.time() + PF_LAUNCH_GRACE_SECS
+    threading.Thread(target=reconcile_port_forwards, daemon=True).start()
+
+
+def stop_port_forwards():
+    with _pf_lock:
+        for name in list(_pf):
+            _pf_stop(name)
 
 
 # ---- VPN actions -----------------------------------------------------------------
@@ -2135,6 +2314,8 @@ def focus_or_launch(p, host=None, force=False):
     kw = resolve_launch(p, host)
     res = {"ok": False, "title": kw.get("title") or ""}
     target = host or project_home(p)
+    if target == "mini" and not _is_generic_remote(p):
+        port_forward_kick(p)
     # Generic ssh remotes aren't "local"/"mini"; don't filter those by host.
     host_filter = None if _is_generic_remote(p) else target
     if not force:
@@ -2550,6 +2731,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .vpn-btn:disabled { opacity: 0.5; cursor: default; }
         .card-vpn { font-size: 0.66rem; line-height: 1.4; padding: 1px 6px; border-radius: 999px;
                     background: rgba(0,0,0,0.3); border: 1px solid rgba(148,163,184,0.5); }
+        .card-fwd { font-size: 0.66rem; line-height: 1.4; padding: 1px 6px; border-radius: 999px;
+                    border: 1px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.35); opacity: 0.6; }
+        .card-fwd.ok { opacity: 1; border-color: #4ade80; box-shadow: 0 0 5px rgba(74,222,128,0.5); }
+        .card-fwd.partial { opacity: 1; border-color: #fbbf24; }
+        .card-fwd.bad { opacity: 1; border-color: #f87171; }
+        #cards .card-fwd { font-size: 0.58rem; padding: 0 4px; }
         .card-vpn.ok { border-color: #4ade80; box-shadow: 0 0 5px rgba(74,222,128,0.5); }
         .card-vpn.bad { border-color: #fbbf24; background: rgba(180,83,9,0.45); }
         .vpn-toast { position: fixed; right: 1.2rem; bottom: 1.2rem; z-index: 90; max-width: 420px;
@@ -3522,6 +3709,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <label>Extra gitignored files to copy on move / sync</label>
                         <input type="text" id="project-sync-extra" placeholder="e.g. .env, config/local.json">
                     </div>
+                    <div class="form-group">
+                        <label>Ports to forward from Minerva to localhost</label>
+                        <input type="text" id="project-forward-ports" placeholder="e.g. 5173-5178, 3000" title="While the project's tmux session runs on Minerva, these ports are forwarded to this laptop's localhost over ssh.">
+                    </div>
                 </details>
 
                 <div class="form-group">
@@ -3601,6 +3792,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let lastPresenceKey = '';
         const VPN_KEYS = ['cxro', 'euvtech'];
         const VPN_LABEL = { cxro: 'CXRO', euvtech: 'euvtech' };
+        // forward_ports: [5173, "5174-5176"] or "5173-5178, 3000" -> sorted ints
+        function parsePorts(spec) {
+            const items = Array.isArray(spec) ? spec : (spec == null ? [] : [spec]);
+            const out = new Set();
+            items.forEach(it => String(it).split(/[\s,]+/).filter(Boolean).forEach(part => {
+                const [a, b] = part.split('-');
+                const lo = parseInt(a, 10), hi = parseInt(b || a, 10);
+                if (lo >= 1 && hi <= 65535 && lo <= hi && hi - lo < 32)
+                    for (let x = lo; x <= hi; x++) out.add(x);
+            }));
+            return [...out].sort((x, y) => x - y).slice(0, 32);
+        }
+        function portsText(ports) {   // [5173..5178, 3000] -> "3000, 5173-5178"
+            const runs = [];
+            (ports || []).forEach(x => {
+                const r = runs[runs.length - 1];
+                if (r && x === r[1] + 1) r[1] = x; else runs.push([x, x]);
+            });
+            return runs.map(([a, b]) => a === b ? `${a}` : `${a}-${b}`).join(', ');
+        }
         function needsVpnOf(p) { return (Array.isArray(p.needs_vpn) ? p.needs_vpn : []).filter(v => VPN_KEYS.includes(v)); }
         function vpnState(v) { return (((miniInfo || {}).vpns || {})[v] || {}).state || 'unknown'; }
 
@@ -3649,6 +3860,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const warn = other ? `<span class="card-warn" data-warn="${escapeHtml(p.name)}" style="display:none" onclick="event.stopPropagation(); openSyncFromWarn(${i})">⚠️</span>` : '';
             const vpn = needsVpnOf(p).length
                 ? `<span class="card-vpn" data-vpn="${escapeHtml(p.name)}" title="needs VPN: ${needsVpnOf(p).map(v => VPN_LABEL[v]).join(', ')}">🔐</span>` : '';
+            const fwdPorts = parsePorts(p.forward_ports);
+            const fwd = col === 'mini' && fwdPorts.length
+                ? `<span class="card-fwd" data-fwd="${escapeHtml(p.name)}" title="forwards ${portsText(fwdPorts)} while its tmux session runs">⇆</span>` : '';
             // Corner mark: "ssh" for generic remotes; a small "home" tag on the
             // home copy of a project that has cards in both columns.
             const mark = home === 'remote'
@@ -3668,7 +3882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const tip = `${p.name}\n${path}\n\nClick: focus its ${where} window, or open one · ⌥-click: new window · drag to reorder`;
             return `
                 <div class="card project-card" draggable="true" data-index="${i}" data-area="${areaOf(p)}" data-host="${col}" data-home="${isHome ? 1 : 0}" title="${escapeHtml(tip)}" style="background: ${escapeHtml(p.background)}; color: ${escapeHtml(p.foreground || '#ffffff')}" onclick="launch(${i}, ${home === 'remote' ? 'null' : `'${col}'`}, event)">
-                    <div class="card-status">${live}${warn}${vpn}</div>
+                    <div class="card-status">${live}${warn}${vpn}${fwd}</div>
                     ${mark}
                     <div class="card-icon">${escapeHtml(p.icon || '📁')}</div>
                     <div class="card-name">${escapeHtml(p.name)}</div>
@@ -3910,6 +4124,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     ? 'needs VPN · not up: ' + down.map(v => `${VPN_LABEL[v]} (${VPN_STATE_TEXT[vpnState(v)] || vpnState(v)})`).join(', ')
                     : 'needs VPN · all up: ' + need.map(v => VPN_LABEL[v]).join(', ');
             });
+            document.querySelectorAll('#cards [data-fwd]').forEach(el => {
+                const p = projects.find(x => x.name === el.dataset.fwd);
+                const want = p ? portsText(parsePorts(p.forward_ports)) : '';
+                const f = d && (d.forwards || {})[el.dataset.fwd];
+                if (!f) {
+                    el.className = 'card-fwd';
+                    el.title = `forwards ${want} to localhost while its tmux session runs (not running now)`;
+                    return;
+                }
+                el.className = 'card-fwd ' + (f.state === 'up' && !f.busy.length ? 'ok' : (f.ports.length ? 'partial' : 'bad'));
+                el.title = (f.ports.length ? `forwarding to localhost: ${portsText(f.ports)}` : 'not forwarding') +
+                    (f.state === 'starting' ? ' (starting…)' : '') +
+                    (f.busy.length ? `\nalready in use on this laptop (retried when free): ${portsText(f.busy)}` : '') +
+                    (f.error ? `\nlast error: ${f.error}` : '');
+            });
             document.querySelectorAll('#cards [data-warn]').forEach(el => {
                 const w = d && (d.dirty || {})[el.dataset.warn];
                 el.style.display = w ? '' : 'none';
@@ -4148,6 +4377,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-tmux-session').value = p.tmux_session || '';
             document.getElementById('project-setup').value = p.setup || '';
             document.getElementById('project-sync-extra').value = (p.sync_extra || []).join(', ');
+            document.getElementById('project-forward-ports').value = portsText(parsePorts(p.forward_ports));
             document.getElementById('project-both').checked = hostsOf(p).length > 1;
             updateHostFields();
             const nv = needsVpnOf(p);
@@ -4387,6 +4617,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             opt('setup', document.getElementById('project-setup').value.trim());
             const extra = document.getElementById('project-sync-extra').value.split(',').map(x => x.trim()).filter(Boolean);
             opt('sync_extra', extra.length ? extra : null);
+            const fwd = parsePorts(document.getElementById('project-forward-ports').value);
+            opt('forward_ports', fwd.length ? fwd : null);
             const needVpn = [...document.querySelectorAll('#project-form .needs-vpn:checked')].map(cb => cb.value);
             opt('needs_vpn', needVpn.length ? needVpn : null);
 
@@ -6046,9 +6278,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Bind first: a second copy (e.g. launchd's KeepAlive respawn while
+    # another instance holds the port) must fail before it touches anything.
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    # Port-forward ssh children of a previous launcher that died uncleanly.
+    subprocess.run(["pkill", "-f", f"LocalCommand={PF_TAG}"], capture_output=True)
     start_cockpit_tunnels()
     start_mini_poller()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"
     print(f"Ghostty Launcher running at {url}")
     if "--no-browser" not in sys.argv:
