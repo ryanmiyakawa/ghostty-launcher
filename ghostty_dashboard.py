@@ -2665,6 +2665,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                       color: #7c89a3; font-weight: 700; padding-top: 0.45rem; line-height: 1.25; }
         .arow-label .n { display: block; opacity: 0.55; letter-spacing: 0.04em; margin-top: 2px; }
         .arow.empty { display: none; }
+        .arow.empty.pad { display: flex; }
+        .arow.empty.pad .arow-label { visibility: hidden; }
+        body:not(.proj-dragging) .arow.empty.pad .cards { border: none; }
+        .lcol-head { align-content: flex-start; }
         body.drag-host-local .lcol[data-host="local"] .arow.empty,
         body.drag-host-mini .lcol[data-host="mini"] .arow.empty { display: flex; }
         #cards .cards { flex: 1; min-width: 0; display: grid; gap: 0.5rem;
@@ -3698,7 +3702,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             container.innerHTML = launcherColumnHtml('mini') + launcherColumnHtml('local');
             wireProjectDrag(container);
             applyMiniInfo();
+            alignColumns();
         }
+
+        // Line the two columns up: same header height, and each area row as
+        // tall as its counterpart (an area present on only one side gets a
+        // blank spacer row on the other). Skipped when the columns stack.
+        function alignColumns() {
+            const cols = [...document.querySelectorAll('#cards .lcol')];
+            const els = [];
+            cols.forEach(c => c.querySelectorAll('.lcol-head, .arow').forEach(e => {
+                e.style.minHeight = ''; e.classList.remove('pad'); els.push(e);
+            }));
+            if (cols.length !== 2 || cols[0].offsetTop !== cols[1].offsetTop) return;
+            const heads = cols.map(c => c.querySelector('.lcol-head'));
+            const hh = Math.max(...heads.map(h => h.offsetHeight));
+            heads.forEach(h => h.style.minHeight = hh + 'px');
+            AREAS.forEach(([key]) => {
+                const rows = cols.map(c => c.querySelector(`.arow[data-area="${key}"]`));
+                if (rows.some(x => !x) || rows.every(x => x.classList.contains('empty'))) return;
+                rows.forEach(x => { if (x.classList.contains('empty')) x.classList.add('pad'); });
+                const h = Math.max(...rows.map(x => x.offsetHeight));
+                rows.forEach(x => x.style.minHeight = h + 'px');
+            });
+        }
+        window.addEventListener('resize', () => alignColumns());
 
         // Drag a project card onto another to move it before/after that card
         // (by which half of the target the pointer is over), or onto an area
@@ -3864,6 +3892,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
             });
             renderVpnStrip();
+            alignColumns();
             document.querySelectorAll('#cards [data-vpn]').forEach(el => {
                 const p = projects.find(x => x.name === el.dataset.vpn);
                 const need = p ? needsVpnOf(p) : [];
