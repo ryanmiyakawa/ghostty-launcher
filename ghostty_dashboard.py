@@ -897,7 +897,8 @@ def resolve_launch(p, host=None):
         raise ValueError(f"{p.get('name')} can't launch on {host}")
     if host == "mini":
         return dict(base, directory=_mini_dir(base["directory"]), ssh=MINI_SSH,
-                    tmux=True, transport="mosh",
+                    tmux=p.get("tmux", True) is not False,
+                    transport="ssh" if p.get("transport") == "ssh" else "mosh",
                     mosh_server=p.get("mosh_server") or MOSH_SERVER_DEFAULT,
                     session=project_tmux_session(p))
     return dict(base, ssh=None, tmux=False, transport="ssh", mosh_server=None,
@@ -3446,11 +3447,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     </div>
                     <div class="form-group">
                         <label>Home</label>
-                        <select id="project-home">
+                        <select id="project-home" onchange="updateHostFields()">
                             <option value="local">💻 Local</option>
                             <option value="mini">🔮 Minerva</option>
                         </select>
                     </div>
+                </div>
+                <div class="form-group" id="both-group">
+                    <label style="display:flex;gap:.5rem;align-items:center;font-weight:normal;">
+                        <input type="checkbox" id="project-both" style="width:auto;" onchange="updateHostFields()">
+                        <span id="project-both-label">Also on Minerva</span>
+                    </label>
+                    <small style="color:#7c89a3;font-size:0.72rem;">Lets it run on both machines: a card in both columns (once the folder exists there), ⇄ sync and Move. Nothing is copied until you sync or move.</small>
                 </div>
 
                 <div class="form-group">
@@ -3486,18 +3494,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                 <div class="form-group">
                     <label>SSH Command (optional, other hosts)</label>
-                    <input type="text" id="project-ssh" placeholder="user@hostname">
+                    <input type="text" id="project-ssh" placeholder="user@hostname" oninput="updateHostFields()">
                     <small style="color:#7c89a3;font-size:0.72rem;">For hosts other than Minerva (use Home for that). If set, connects via ssh -t and cd's into Directory Path above; Home is then ignored.</small>
                 </div>
 
-                <div class="form-group">
+                <div class="form-group" id="remote-opts">
                     <label style="display:flex;gap:.5rem;align-items:center;font-weight:normal;">
-                        <input type="checkbox" id="project-tmux" style="width:auto;"> Persistent tmux session (remote only)
+                        <input type="checkbox" id="project-tmux" style="width:auto;"> Persistent tmux session
                     </label>
                     <label style="display:flex;gap:.5rem;align-items:center;font-weight:normal;">
                         <input type="checkbox" id="project-mosh" style="width:auto;"> Connect with mosh instead of ssh
                     </label>
-                    <small style="color:#7c89a3;font-size:0.72rem;">tmux: reattaches to a session named after the project, so closing the window only detaches. mosh: the window survives sleep / network changes.</small>
+                    <small style="color:#7c89a3;font-size:0.72rem;">For Minerva (and SSH-host) windows only; local windows are plain Ghostty. tmux: reattaches to a session named after the project, so closing the window only detaches. mosh: the window survives sleep / network changes.</small>
                 </div>
 
                 <details class="adv">
@@ -4087,9 +4095,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-icon').value = '📁';
             document.getElementById('project-directory').value = '';
             document.getElementById('project-ssh').value = '';
-            document.getElementById('project-tmux').checked = false;
-            document.getElementById('project-mosh').checked = false;
-            setExtraFields({ area: 'personal', home: home === 'mini' ? 'mini' : 'local' }, false);
+            document.getElementById('project-tmux').checked = true;
+            document.getElementById('project-mosh').checked = true;
+            setExtraFields({ area: 'personal', home: home === 'mini' ? 'mini' : 'local',
+                             hosts: [home === 'mini' ? 'mini' : 'local'] }, false);
             document.getElementById('project-bg').value = '#1a1a2e';
             document.getElementById('project-bg-picker').value = '#1a1a2e';
             document.getElementById('project-fg').value = '#ffffff';
@@ -4106,8 +4115,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-icon').value = p.icon || '📁';
             document.getElementById('project-directory').value = p.directory || '';
             document.getElementById('project-ssh').value = p.ssh || '';
-            document.getElementById('project-tmux').checked = !!p.tmux;
-            document.getElementById('project-mosh').checked = p.transport === 'mosh';
+            const remoteDefault = !isGenericRemote(p);   // Minerva: on unless turned off
+            document.getElementById('project-tmux').checked = remoteDefault ? p.tmux !== false : !!p.tmux;
+            document.getElementById('project-mosh').checked = remoteDefault ? p.transport !== 'ssh' : p.transport === 'mosh';
             setExtraFields(p, true);
             document.getElementById('project-bg').value = p.background;
             document.getElementById('project-bg-picker').value = p.background;
@@ -4117,6 +4127,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('modal').classList.add('active');
         }
 
+        // Form: "Also on <other machine>" names the non-home machine; the
+        // tmux/mosh options only show when a Minerva or SSH-host window is
+        // possible.
+        function updateHostFields() {
+            const ssh = document.getElementById('project-ssh').value.trim();
+            const generic = !!ssh && ssh !== 'rm-mini';
+            const home = ssh === 'rm-mini' ? 'mini' : document.getElementById('project-home').value;
+            const other = home === 'mini' ? 'local' : 'mini';
+            document.getElementById('project-both-label').textContent = `Also on ${HOST_ICON[other]} ${HOST_NAME[other]}`;
+            document.getElementById('both-group').style.display = generic ? 'none' : '';
+            const both = document.getElementById('project-both').checked;
+            document.getElementById('remote-opts').style.display = (generic || home === 'mini' || both) ? '' : 'none';
+        }
+
         function setExtraFields(p, editing) {
             document.getElementById('project-area').value = areaOf(p);
             const home = homeOf(p);
@@ -4124,6 +4148,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             document.getElementById('project-tmux-session').value = p.tmux_session || '';
             document.getElementById('project-setup').value = p.setup || '';
             document.getElementById('project-sync-extra').value = (p.sync_extra || []).join(', ');
+            document.getElementById('project-both').checked = hostsOf(p).length > 1;
+            updateHostFields();
             const nv = needsVpnOf(p);
             document.querySelectorAll('#project-form .needs-vpn').forEach(cb => cb.checked = nv.includes(cb.value));
             const other = editing ? otherHostOf(p) : null;
@@ -4354,6 +4380,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 area: document.getElementById('project-area').value,
                 home: home
             };
+            if (ssh) delete project.hosts;
+            else project.hosts = document.getElementById('project-both').checked ? ['local', 'mini'] : [home];
             const opt = (key, val) => { if (val) project[key] = val; else delete project[key]; };
             opt('tmux_session', document.getElementById('project-tmux-session').value.trim());
             opt('setup', document.getElementById('project-setup').value.trim());
