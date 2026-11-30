@@ -20,6 +20,17 @@ import webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, urlparse
 
+# Under launchd (KeepAlive agent, `launchctl kickstart`) PATH is only
+# /usr/bin:/bin:/usr/sbin:/sbin. Ghostty windows inherit it, so `-e mosh ...`
+# can't find Homebrew's mosh and the window closes instantly (Minerva cards
+# "don't open"). Put the Homebrew/local bin dirs on PATH for every child.
+_path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":")
+for _d in ("/usr/local/bin", "/opt/homebrew/bin", os.path.expanduser("~/.local/bin")):
+    if _d not in _path:
+        _path.insert(0, _d)
+os.environ["PATH"] = ":".join(_path)
+del _path
+
 # Git-history "storybook" (Phase 1: raw commit timelines, no AI). Kept in its
 # own module so this file stays manageable; see storybook.py.
 import storybook
