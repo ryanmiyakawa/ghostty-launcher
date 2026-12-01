@@ -227,7 +227,9 @@ connect.
 
 ## Phase 8: Optional extras
 
-- **Plot viewer** (server): `mkdir -p ~/view`, fill in
+- **Plot viewer** (server): `mkdir -p ~/view`, copy
+  [`deploy/server/view-server.py`](server/view-server.py) to `~/.local/bin/` (a thumbnail
+  gallery, newest first, deletes files older than 30 days), fill in
   [`deploy/server/com.example.view-server.plist`](server/com.example.view-server.plist), load it
   like the RC agent. Verify (laptop): `curl -sI http://SERVER_TS_NAME:8800/ | head -1` → `200`.
   If the server's macOS firewall is on, [HUMAN] allow incoming connections for python3.
