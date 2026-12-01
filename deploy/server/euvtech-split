@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+#
+# euvtech-split — connect the euvtech OpenVPN Access Server profile as a TRUE
+# split tunnel, so it can coexist with a second VPN.
+#
+# The AS server pushes a full-tunnel redirect (0/1 + 128/1). We drop all pushed
+# routes with --route-nopull and add back only euvtech's internal subnets, so
+# everything else (incl. your other VPN) keeps its own path.
+#
+# Server copy for an always-on host: the network details (subnets, DNS, gateway
+# hosts) are NOT in this file; they're read from ~/.vpn/euvtech-split.conf
+# (see euvtech-split.conf.example; never commit the real one). The SAML login
+# URL is printed, not opened: open it on your laptop or phone.
+#
+# Usage:
+#   euvtech-split                 # connect (default profile), Ctrl-C to disconnect
+#   euvtech-split -p /path.ovpn   # use a specific .ovpn profile
+#   euvtech-split -r 10.9.0.0/24  # override/add routed subnets (repeatable)
+#
+# On connect, watch the log for a WEB_AUTH / AUTH_PENDING URL — open it in a
+# browser, log in, and the tunnel finishes coming up.
+
+set -euo pipefail
+
+PROFILE_DIR="$HOME/Library/Application Support/OpenVPN Connect/profiles"
+PROFILE=""                       # -p override
+ROUTES=()                        # -r overrides; empty => DEFAULT_ROUTES
+GW_HOSTS=()
+
+# Site settings (all required; see euvtech-split.conf.example):
+#   PROFILE_DEFAULT  path to the .ovpn profile
+#   DEFAULT_ROUTES   internal subnets to send through the tunnel (CIDR array)
+#   DNS_SERVER       internal resolver;  DNS_DOMAIN  its search domain
+#   DEFAULT_GW_HOSTS public hosts that only accept the VPN's egress IP
+#                    (e.g. an SSH jump gateway); each gets a /32 via the tunnel
+CONF="${EUVTECH_SPLIT_CONF:-$HOME/.vpn/euvtech-split.conf}"
+if [ ! -f "$CONF" ]; then
+  echo "Missing $CONF (copy euvtech-split.conf.example and fill it in)." >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+. "$CONF"
+: "${DNS_SERVER:?set DNS_SERVER in $CONF}" "${DNS_DOMAIN:?set DNS_DOMAIN in $CONF}"
+GW_HOSTS=("${DEFAULT_GW_HOSTS[@]}")
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--profile) PROFILE="${2:?-p needs a path}"; shift 2 ;;
+    -r|--route)   ROUTES+=("${2:?-r needs a CIDR}"); shift 2 ;;
+    -g|--gateway) GW_HOSTS+=("${2:?-g needs a hostname}"); shift 2 ;;
+    -h|--help)    usage 0 ;;
+    *) echo "unknown arg: $1" >&2; usage 1 ;;
+  esac
+done
+
+# --- locate the openvpn binary (brew puts it under /opt/homebrew or /usr/local) ---
+OPENVPN="$(command -v openvpn || true)"
+for c in /opt/homebrew/sbin/openvpn /usr/local/sbin/openvpn /opt/homebrew/bin/openvpn /usr/local/bin/openvpn; do
+  [ -z "$OPENVPN" ] && [ -x "$c" ] && OPENVPN="$c"
+done
+if [ -z "$OPENVPN" ]; then
+  echo "openvpn not found. Install it with:  brew install openvpn" >&2
+  exit 1
+fi
+
+# --- refuse to start if another euvtech openvpn session is already up (prevents
+#     the multiple-session SAML races / ghost tunnels we hit before). Only
+#     euvtech's: an always-on second VPN on this host must not block it. ---
+if pgrep -qf '[o]penvpn --config .*euvtech'; then
+  echo "An euvtech openvpn session is already running:" >&2
+  pgrep -lf '[o]penvpn --config .*euvtech' >&2
+  echo "Stop it first (Ctrl-C its terminal, or:  sudo pkill -f 'openvpn --config')" >&2
+  exit 1
+fi
+if pgrep -qxf '/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect' 2>/dev/null \
+   || pgrep -q 'OpenVPN Connect$' 2>/dev/null; then
+  echo "NOTE: the OpenVPN Connect GUI is running — quit it so it doesn't open a" >&2
+  echo "      second euvtech session:  osascript -e 'quit app \"OpenVPN Connect\"'" >&2
+  echo >&2
+fi
+
+# --- pick the profile: -p, else newest .ovpn in the OpenVPN Connect profiles dir ---
+if [ -z "$PROFILE" ] && [ -n "${PROFILE_DEFAULT:-}" ]; then
+  PROFILE="$PROFILE_DEFAULT"
+fi
+if [ -z "$PROFILE" ]; then
+  PROFILE="$(ls -t "$PROFILE_DIR"/*.ovpn 2>/dev/null | head -1 || true)"
+fi
+if [ -z "$PROFILE" ] || [ ! -f "$PROFILE" ]; then
+  echo "No .ovpn profile found. Pass one with -p /path/to/profile.ovpn" >&2
+  echo "(looked in: $PROFILE_DIR)" >&2
+  exit 1
+fi
+
+# --- default routed subnets come from the conf file ---
+if [ "${#ROUTES[@]}" -eq 0 ]; then
+  ROUTES=("${DEFAULT_ROUTES[@]}")
+fi
+
+# CIDR -> "network netmask" for openvpn --route
+cidr_to_route() {
+  local cidr="$1" net="${1%/*}" bits="${1#*/}"
+  local mask=$(( 0xffffffff ^ ((1 << (32 - bits)) - 1) ))
+  printf '%s %d.%d.%d.%d' "$net" \
+    $(( (mask>>24)&255 )) $(( (mask>>16)&255 )) $(( (mask>>8)&255 )) $(( mask&255 ))
+}
+
+ROUTE_ARGS=()
+for c in "${ROUTES[@]}"; do
+  # shellcheck disable=SC2046
+  ROUTE_ARGS+=( --route $(cidr_to_route "$c") )
+done
+
+# resolve each public gateway host NOW (before the tunnel is up, via normal DNS)
+# and route its current IPv4(s) as /32 through the tunnel.
+resolve_ipv4() { dscacheutil -q host -a name "$1" | awk '/^ip_address:/{print $2}'; }
+GW_ROUTED=()
+for h in "${GW_HOSTS[@]}"; do
+  for ip in $(resolve_ipv4 "$h"); do
+    ROUTE_ARGS+=( --route "$ip" 255.255.255.255 )
+    GW_ROUTED+=("$h=$ip")
+  done
+done
+
+# Pin euvtech's OWN server IP(s) to the physical gateway (net_gateway keyword).
+# This is exactly what Cisco Secure Client does for its server: it keeps the
+# control channel on the real interface, so when another VPN (e.g. LBL) briefly
+# grabs the default route on connect, euvtech's tunnel isn't pulled into it and
+# dropped. Server hosts are read straight from the profile's `remote` lines.
+SRV_PINNED=()
+for sh in $(awk '/^[[:space:]]*remote /{print $2}' "$PROFILE" | sort -u); do
+  for ip in $(resolve_ipv4 "$sh"); do
+    ROUTE_ARGS+=( --route "$ip" 255.255.255.255 net_gateway )
+    SRV_PINNED+=("$sh=$ip")
+  done
+done
+
+# --- scoped resolver so *.$DNS_DOMAIN resolves via the internal DNS over the tunnel ---
+RESOLVER="/etc/resolver/$DNS_DOMAIN"
+setup_dns() {
+  if [ ! -f "$RESOLVER" ] || ! grep -q "$DNS_SERVER" "$RESOLVER" 2>/dev/null; then
+    echo "==> installing scoped resolver $RESOLVER -> $DNS_SERVER"
+    sudo mkdir -p /etc/resolver
+    echo "nameserver $DNS_SERVER" | sudo tee "$RESOLVER" >/dev/null
+  fi
+}
+
+echo "==> openvpn : $OPENVPN"
+echo "==> profile : $PROFILE"
+echo "==> routes  : ${ROUTES[*]}"
+echo "==> gateway : ${GW_ROUTED[*]:-none resolved}"
+echo "==> srv-pin : ${SRV_PINNED[*]:-none resolved} (kept on physical iface)"
+echo "==> dns     : *.$DNS_DOMAIN -> $DNS_SERVER"
+echo "    SAML: the login URL below is boxed off; open it on your laptop or phone."
+echo
+
+setup_dns
+
+# Stream openvpn's output through this filter: print every line unchanged, but
+# when a URL scrolls by, box it off (so it's not buried). It is NOT opened:
+# this runs on a headless server, so you open it on another device.
+highlight_saml() {
+  # Stop the URL at whitespace OR any quote/paren/angle-bracket — openvpn logs
+  # the pushed URL wrapped in '...', and a trailing quote silently corrupts the
+  # SAML RelayState ("Invalid RelayState") if it's carried into the browser.
+  local Y='' C='' R='' line url re="https?://[^[:space:]\"')(<>\`]+"
+  if [ -t 1 ]; then Y=$'\033[1;33m'; C=$'\033[1;36m'; R=$'\033[0m'; fi
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    if [[ "$line" =~ $re ]]; then
+      url="${BASH_REMATCH[0]}"; url="${url%[.,;]}"   # trim a stray trailing punct
+      printf '\n%s\n'  "${Y}===================== SIGN IN (newest URL) =====================${R}"
+      printf '%s\n'    "${Y}  If openvpn restarted, ONLY the most recent box is valid:${R}"
+      printf '%s\n'    "${C}    ${url}${R}"
+      printf '%s\n\n'  "${Y}===============================================================${R}"
+    fi
+  done
+}
+
+# --setenv IV_SSO webauth advertises SAML/web-auth capability to the Access
+# Server; without it the server rejects the community client with AUTH_FAILED
+# ("requires web based SAML authentication"). --auth-retry interact keeps the
+# session pending while you complete the browser login.
+# Prime sudo first so its password prompt stays on the tty (not swallowed by the
+# pipe), then stream openvpn through the highlighter.
+sudo -v
+sudo "$OPENVPN" \
+  --config "$PROFILE" \
+  --setenv IV_SSO openurl,webauth,crtext \
+  --auth-retry interact \
+  --route-nopull \
+  "${ROUTE_ARGS[@]}" 2>&1 | highlight_saml

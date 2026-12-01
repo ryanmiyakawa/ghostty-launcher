@@ -1,0 +1,2 @@
+# Both machines append index lines; keep both sides instead of conflicting.
+MEMORY.md merge=union

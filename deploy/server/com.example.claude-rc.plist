@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Claude Remote Control host for ONE project, kept running by launchd.
+     Fill in: __LABEL__ (e.g. com.yourname.claude-rc.myrepo), __HOME__,
+     __PROJECT_DIR__ (absolute), __CLAUDE__ (output of `command -v claude`),
+     __PREFIX__ (session-name prefix shown in the app, e.g. server-myrepo).
+     Before loading: run `claude` once in __PROJECT_DIR__ (trust the folder)
+     and `claude remote-control` once interactively (answer the enable prompt). -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>__LABEL__</string>
+    <key>WorkingDirectory</key><string>__PROJECT_DIR__</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-lc</string>
+        <string>exec __CLAUDE__ remote-control --spawn worktree --remote-control-session-name-prefix __PREFIX__</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>30</integer>
+    <key>StandardOutPath</key><string>__HOME__/Library/Logs/claude-rc/__PREFIX__.log</string>
+    <key>StandardErrorPath</key><string>__HOME__/Library/Logs/claude-rc/__PREFIX__.log</string>
+</dict>
+</plist>

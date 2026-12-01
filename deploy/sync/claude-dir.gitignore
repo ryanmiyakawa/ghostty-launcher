@@ -1,0 +1,16 @@
+# ~/.claude/.gitignore: a WHITELIST. Ignore everything in ~/.claude except
+# what's synced between machines. Never un-ignore credentials, settings with
+# tokens, or session transcripts (projects/*/*.jsonl).
+/*
+!/.gitignore
+!/.gitattributes
+!/sync.sh
+!/CLAUDE.md
+!/skills/
+!/projects/
+/projects/*
+# One line per project whose memory you want shared, e.g.
+# !/projects/-Users-you-Documents-myrepo/
+/projects/*/*
+!/projects/*/memory/
+.DS_Store

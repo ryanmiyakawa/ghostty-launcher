@@ -1,0 +1,17 @@
+# Site settings for euvtech-split. Copy to ~/.vpn/euvtech-split.conf on the
+# server and fill in the real values (ask a colleague who already has them).
+# Never commit the filled-in copy: it describes the internal network.
+
+PROFILE_DEFAULT="$HOME/.vpn/euvtech.ovpn"     # your own .ovpn profile
+
+# Internal subnets to route through the tunnel. Everything else stays on the
+# home connection.
+DEFAULT_ROUTES=(10.X.0.0/16 172.X.X.0/21)
+
+# Internal DNS server and its domain (gets a scoped /etc/resolver entry).
+DNS_SERVER="10.X.X.X"
+DNS_DOMAIN="example.local"
+
+# Public hosts that only accept connections from the VPN's egress IP
+# (e.g. the SSH jump gateway). Each is routed as a /32 through the tunnel.
+DEFAULT_GW_HOSTS=(gateway.example.com)
