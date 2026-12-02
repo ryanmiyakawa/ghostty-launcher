@@ -1,0 +1,32 @@
+#!/bin/bash
+# lpull PATH... : copy files or folders from the laptop to the SAME path on
+# this server, so a path dragged from the laptop's Finder works here as-is.
+# Skips paths that already exist here; LPULL_FORCE=1 re-copies them.
+# LPULL_FILES_ONLY=1 refuses folders; LPULL_MAX_MB=N refuses bigger files.
+# Needs ssh host alias "laptop" (override with LPULL_HOST) whose key the laptop
+# restricts to serve-file.
+set -uo pipefail
+HOSTA="${LPULL_HOST:-laptop}"
+rc=0
+for p in "$@"; do
+  case "$p" in "~/"*) p="$HOME/${p#~/}" ;; esac
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  if [ -e "$p" ] && [ -z "${LPULL_FORCE:-}" ]; then echo "already here: $p"; continue; fi
+  kind="$(ssh "$HOSTA" "kind $p" 2>&1)" || { echo "lpull: $p: $kind" >&2; rc=1; continue; }
+  if [ "$kind" = d ] && [ -n "${LPULL_FILES_ONLY:-}" ]; then
+    echo "lpull: $p: is a folder on the laptop; run: lpull '$p'" >&2; rc=1; continue
+  fi
+  size="${kind#f }"
+  if [ "$kind" != d ] && [ -n "${LPULL_MAX_MB:-}" ] && [ "$size" -gt $(( LPULL_MAX_MB * 1048576 )) ]; then
+    echo "lpull: $p: $(( size / 1048576 )) MB is over ${LPULL_MAX_MB} MB; run: lpull '$p'" >&2; rc=1; continue
+  fi
+  mkdir -p "$(dirname "$p")"
+  if [ "$kind" = d ]; then
+    ssh "$HOSTA" "tar $p" | tar -xf - -C "$(dirname "$p")" || { echo "lpull: $p: copy failed" >&2; rc=1; continue; }
+  else
+    tmp="$p.lpull.$$"
+    if ssh "$HOSTA" "cat $p" > "$tmp"; then mv -f "$tmp" "$p"; else rm -f "$tmp"; echo "lpull: $p: copy failed" >&2; rc=1; continue; fi
+  fi
+  echo "pulled: $p"
+done
+exit $rc

@@ -248,6 +248,24 @@ connect.
   [`deploy/hooks.json`](hooks.json) into `~/.claude/settings.json` on both machines. On the
   laptop, add `{"name": "server", "ssh": "rm-mini", "local_port": 9010}` to the `hosts` list
   in `~/.claude/agent-cockpit-hosts.json` (see [`config/hosts.example.json`](../config/hosts.example.json)).
+- **Drag-and-drop files from the laptop**: dropping a Finder file into a server window pastes
+  a laptop path. With this, the server copies it to the **same path** (works because both
+  machines share the home path), automatically in Claude prompts and with `lpull <path>` in a
+  shell. Files in [`deploy/dropin/`](dropin/).
+  1. [HUMAN] Laptop: System Settings → General → Sharing → Remote Login on, only `USER`.
+  2. Server: `ssh-keygen -t ed25519 -N "" -C server-lpull -f ~/.ssh/id_ed25519_laptop`, and add a
+     `Host laptop` entry (HostName = the laptop's Tailscale name, that key, `IdentitiesOnly yes`,
+     `BatchMode yes`, `ConnectTimeout 5`).
+  3. Laptop: copy `serve-file` to `~/.local/bin/`, then append to `~/.ssh/authorized_keys`:
+     `from="<server Tailscale IP>",restrict,command="/Users/USER/.local/bin/serve-file" <server's id_ed25519_laptop.pub>`.
+     The key can then only read files in the laptop's home folder (not `Library` or hidden
+     files): no shell, no writes, no port forwarding.
+  4. Server: copy `lpull` and `lpull-hook.py` to `~/.local/bin/`, and add a `UserPromptSubmit`
+     hook to `~/.claude/settings.json`:
+     `{"hooks": [{"type": "command", "command": "python3 ~/.local/bin/lpull-hook.py", "timeout": 130}]}`.
+     The hook only fetches single files up to 200 MB; folders and bigger files need `lpull`.
+  Verify (server): `lpull ~/Desktop/<some file>` prints `pulled:`; `ssh laptop "cat ~/.ssh/config"`
+  is denied.
 - **Large data**: if the server's disk is small, mount a NAS share and tell Claude in the server's
   CLAUDE.md to put big outputs there (code and venvs stay on the internal disk).
 - **Surviving reboots**: tmux sessions don't survive a reboot; reopen them from the launcher and

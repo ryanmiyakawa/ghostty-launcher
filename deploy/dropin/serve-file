@@ -1,0 +1,34 @@
+#!/bin/bash
+# serve-file: forced command for the server's key in the LAPTOP's
+# ~/.ssh/authorized_keys. Lets the server read files from your home folder
+# (for drag-and-drop paths) and nothing else: no shell, no writes, nothing in
+# ~/Library or in any hidden (dot) folder or file.
+#
+#   kind <path>   prints "f <bytes>" (file) or "d" (directory)
+#   cat  <path>   streams a file
+#   tar  <path>   streams a directory as a tar archive
+set -euo pipefail
+req="${SSH_ORIGINAL_COMMAND:-}"
+mode="${req%% *}"
+path="${req#* }"
+case "$mode" in kind|cat|tar) ;; *) echo "usage: kind|cat|tar <path>" >&2; exit 2 ;; esac
+[ "$mode" != "$req" ] || { echo "usage: kind|cat|tar <path>" >&2; exit 2; }
+
+real="$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path")"
+case "$real" in
+  "$HOME"/*) ;;
+  *) echo "denied: outside home" >&2; exit 3 ;;
+esac
+rel="${real#"$HOME"/}"
+case "/$rel/" in
+  */.*|/Library/*) echo "denied: hidden or Library path" >&2; exit 3 ;;
+esac
+[ -e "$real" ] || { echo "not found: $path" >&2; exit 4; }
+
+case "$mode" in
+  kind) if [ -d "$real" ]; then echo d; else echo "f $(stat -f %z "$real")"; fi ;;
+  cat)  [ -f "$real" ] || { echo "not a file" >&2; exit 4; }; exec cat -- "$real" ;;
+  tar)  [ -d "$real" ] || { echo "not a directory" >&2; exit 4; }
+        exec tar -C "$(dirname "$real")" -cf - -- "$(basename "$real")" ;;
+  *)    echo "usage: kind|cat|tar <path>" >&2; exit 2 ;;
+esac
