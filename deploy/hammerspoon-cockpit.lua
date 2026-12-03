@@ -306,3 +306,7 @@ cockpitFocusServer:setCallback(function(method, path, headers, body)
 end)
 cockpitFocusServer:start()
 -- <<< agent-cockpit
+
+-- Ctrl+Shift+V: paste the laptop clipboard into a Claude on Minerva
+-- (deploy/hammerspoon-minerva-paste.lua, symlinked as minerva_paste.lua).
+require("minerva_paste")

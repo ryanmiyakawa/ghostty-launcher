@@ -1,0 +1,29 @@
+#!/bin/bash
+# clip-in png|text — put stdin on THIS Mac's clipboard.
+# Runs on the server (Minerva); the laptop's paste-to-Minerva shortcut
+# (deploy/hammerspoon-minerva-paste.lua) pipes its clipboard here over ssh,
+# so Claude's Ctrl+V image paste on the server sees the laptop's image.
+# Needs a logged-in GUI session on the server (that's where the clipboard lives).
+# Images are also kept as files in ~/.cache/clip-in (last 20) and the path is
+# printed, as a fallback you can hand to Claude.
+set -euo pipefail
+dir="$HOME/.cache/clip-in"
+mkdir -p "$dir"
+
+case "${1:-}" in
+  png)
+    f="$dir/clip-$(date +%Y%m%d-%H%M%S).png"
+    cat > "$f"
+    [ -s "$f" ] || { rm -f "$f"; echo "clip-in: empty image" >&2; exit 1; }
+    osascript -e "set the clipboard to (read (POSIX file \"$f\") as «class PNGf»)"
+    ls -1t "$dir"/clip-*.png | tail -n +21 | while IFS= read -r old; do rm -f "$old"; done
+    echo "$f"
+    ;;
+  text)
+    LANG=en_US.UTF-8 pbcopy
+    ;;
+  *)
+    echo "usage: clip-in png|text   (reads stdin)" >&2
+    exit 2
+    ;;
+esac
