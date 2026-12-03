@@ -4,6 +4,8 @@
 # launcher/dashboard agent (com.rhmiyakawa.ghostty-launcher, port 8457).
 # Idempotent — safe to re-run after pulling.
 # Usage: ./install-mac.sh [--launcher]
+# The Cockpit labels this machine's sessions "mac"; set COCKPIT_MACHINE to name
+# it otherwise (e.g. COCKPIT_MACHINE=minerva ./install-mac.sh on a server).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -19,7 +21,9 @@ mkdir -p "$HOME/Library/LaunchAgents"
 # Copy a plist into LaunchAgents with the repo's home path swapped for this
 # user's, then (re)load it.
 install_agent() {  # <plist file in deploy/> <label>
-  sed "s#/Users/rhmiyakawa#$HOME#g" "$REPO/deploy/$1" > "$HOME/Library/LaunchAgents/$1"
+  sed -e "s#/Users/rhmiyakawa#$HOME#g" \
+      -e "s#<string>mac</string>#<string>${COCKPIT_MACHINE:-mac}</string>#" \
+      "$REPO/deploy/$1" > "$HOME/Library/LaunchAgents/$1"
   launchctl bootout "gui/$(id -u)/$2" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$1"
 }
